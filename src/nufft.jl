@@ -2,6 +2,9 @@
 # Barnett, Magland & af Klinteberg (2019), SIAM J. Sci. Comput. 41, C479.
 # Port of dmt's lib/cpu/nufft_cpu.cpp.
 
+using FFTW: FFTW
+using LinearAlgebra: mul!
+
 const NUFFT_PAD = 16          # grid padding (cells) on each side, ≥ widest kernel
 const NUFFT_MAX_WIDTH = 8
 const NUFFT_TOL_RANGE = (1e-7, 1e-2)
@@ -86,26 +89,34 @@ function NUFFTType1(modes::Integer, tol::Real = 1e-6)
         cheb = [(n == 0 ? 1.0 : 2.0) / np *
                 sum(vals[j + 1] * cos(π * n * (j + 0.5) / np) for j in 0:(np - 1))
                 for n in 0:(np - 1)]
+        # Accumulate Σₙ cheb[n] Tₙ(u) in monomials, with the Chebyshev
+        # recurrence Tₙ = 2u Tₙ₋₁ - Tₙ₋₂ on coefficient vectors.
         mono = zeros(Float64, np)
         tm2 = zeros(Float64, np); tm2[1] = 1.0              # T₀
         tm1 = zeros(Float64, np); np > 1 && (tm1[2] = 1.0)  # T₁
+        tn = zeros(Float64, np)
         for n in 0:(np - 1)
             if n == 0
-                tn = tm2
+                tn .= tm2
             elseif n == 1
-                tn = tm1
+                tn .= tm1
             else
-                tn = [2 * (q > 1 ? tm1[q - 1] : 0.0) - tm2[q] for q in 1:np]
-                tm2, tm1 = tm1, tn
+                for q in 1:np
+                    tn[q] = 2 * (q > 1 ? tm1[q - 1] : 0.0) - tm2[q]
+                end
+                tm2 .= tm1
+                tm1 .= tn
             end
             mono .+= cheb[n + 1] .* tn
         end
         coef[:, k + 1] .= Float32.(mono)
     end
 
-    fft = FFTW.plan_bfft(zeros(ComplexF32, nf); flags = FFTW.ESTIMATE, num_threads = 1)
+    fft = _bfft_plan(nf)
     return NUFFTType1(Int(modes), Float64(tol), w, β, nf, half, deg, coef, inv_psi, fft)
 end
+
+_bfft_plan(n::Integer) = FFTW.plan_bfft(zeros(ComplexF32, n); flags = FFTW.ESTIMATE, num_threads = 1)
 
 Base.show(io::IO, p::NUFFTType1) =
     print(io, "NUFFTType1(modes=$(p.modes), tol=$(p.tol), w=$(p.w), nf=$(p.nf))")

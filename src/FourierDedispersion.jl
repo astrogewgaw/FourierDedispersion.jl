@@ -1,10 +1,7 @@
 module FourierDedispersion
 
-using FFTW
-using LinearAlgebra
-
-export DelayModel, DDMTFFTPlan, dedisperse, dedisperse!, output_nsamps, method_used,
-       max_delay, suggested_nsamps, NUFFTType1, NUFFTScratch, nufft1!, KDM
+export DDMTFFTPlan, DelayModel, KDM, NUFFTScratch, NUFFTType1, dedisperse, dedisperse!,
+       max_delay, method_used, nufft1!, output_nsamps, suggested_nsamps
 
 include("utils.jl")
 include("delays.jl")

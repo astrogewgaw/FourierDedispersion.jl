@@ -1,4 +1,4 @@
-using FFTW: rfft, irfft
+using FFTW: irfft, rfft
 
 # Float64 reference with the same single transform: every (trial, channel)
 # shifted by its own phase ramp, with no tiling, phasor recurrence or NUFFT.
@@ -132,11 +132,11 @@ relerr(a, b) = maximum(abs.(a .- b)) / maximum(abs, b)
         # Gaussian pulse arriving at f_ref at (fractional) sample T: in channel c
         # it peaks at T + τ_c, sampled exactly.
         function pulse(T)
-            x = zeros(Float32, nsamps, nch)
+            wf = zeros(Float32, nsamps, nch)
             for c in 1:nch, t in 0:(nsamps - 1)
-                x[t + 1, c] = exp(-(t - (T + dm_true * m.rate[c]))^2 / (2σ^2))
+                wf[t + 1, c] = exp(-(t - (T + dm_true * m.rate[c]))^2 / (2σ^2))
             end
-            return x
+            return wf
         end
         p = DDMTFFTPlan(F_MIN, F_MAX, nch, tsamp, 0.0, 40.0, 0.25)
         M = p.model.offset

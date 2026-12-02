@@ -3,7 +3,7 @@
 #   julia --project -t auto bench/bench.jl [log2 nsamps ...]
 #
 # Prints the best of 3 runs (after one warm-up run) per configuration.
-using FourierDedispersion, Random, Printf
+using FourierDedispersion, Printf, Random
 
 const F_MIN, F_MAX, NCHANS, TSAMP = 1200.0, 1600.0, 1024, 64e-6
 const DM_STEP = 0.25

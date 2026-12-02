@@ -2,6 +2,9 @@
 # A&A 657, A46), with exact fractional delays. A uniform DM run is summed per
 # frequency bin with a type-1 NUFFT (dmt's DDMTFFT). Batch processing only.
 
+using FFTW: FFTW
+using LinearAlgebra: mul!
+
 "Shortest uniform run of DM trials that the NUFFT sums under `method = :auto`."
 const MIN_NUFFT_RUN = 32
 "Bins per NUFFT work item, so that each DM column receives a contiguous block."
@@ -9,9 +12,9 @@ const NUFFT_BINS = 16
 "Default cap on one segment's channel spectra, in bytes."
 const DEFAULT_MAX_SPECTRA_BYTES = 1 << 29
 
-struct NufftRun
+struct NufftRun{P}
     run::UniformRun
-    plan::NUFFTType1
+    plan::NUFFTType1{P}
 end
 
 # FFT plans and buffers of one transform length.
@@ -63,15 +66,15 @@ Keywords:
 
 Use [`dedisperse`](@ref) or [`dedisperse!`](@ref) to run it.
 """
-mutable struct DDMTFFTPlan
+struct DDMTFFTPlan{P,G<:Geometry}
     model::DelayModel
     method::Symbol             # :brute or :nufft (resolved)
     tolerance::Float64
     ntasks::Int
     max_segment::Int
-    runs::Vector{NufftRun}
+    runs::Vector{NufftRun{P}}
     brute_dms::Vector{Int}
-    geometries::Dict{Int,Any}
+    geometries::Dict{Int,G}
     brute_scratch::Vector{BruteScratch}
 end
 
@@ -83,10 +86,13 @@ function DDMTFFTPlan(model::DelayModel; method::Symbol = :auto, tolerance::Real 
         throw(ArgumentError("unknown method :$method (use :auto, :brute or :nufft)"))
     ntasks ≥ 1 || throw(ArgumentError("ntasks must be ≥ 1"))
     resolved = resolve_method(method, model)
-    nufft_runs = NufftRun[]
+    # Concrete FFTW plan types, taken from tiny plans, keep the fields concrete.
+    P = typeof(_bfft_plan(2))
+    G = Geometry{typeof(_r2c_plan(2)),typeof(_c2r_plan(2))}
+    nufft_runs = NufftRun{P}[]
     by_nufft = falses(ndms(model))
     if resolved === :nufft
-        plans = Dict{Int,NUFFTType1}()
+        plans = Dict{Int,NUFFTType1{P}}()
         for r in model.runs
             _is_nufft_run(model, r, true) || continue
             p = get!(() -> NUFFTType1(r.count, tolerance), plans, r.count)
@@ -98,9 +104,9 @@ function DDMTFFTPlan(model::DelayModel; method::Symbol = :auto, tolerance::Real 
     ctx = context(model)
     seg = max_segment_length(ctx, nactive(model), max_spectra_bytes)
     max_segment === nothing || (seg = min(seg, Int(max_segment)))
-    return DDMTFFTPlan(model, resolved, Float64(tolerance), Int(ntasks), seg,
-                       nufft_runs, brute_dms, Dict{Int,Any}(),
-                       [BruteScratch() for _ in 1:ntasks])
+    return DDMTFFTPlan{P,G}(model, resolved, Float64(tolerance), Int(ntasks), seg,
+                            nufft_runs, brute_dms, Dict{Int,G}(),
+                            [BruteScratch() for _ in 1:ntasks])
 end
 
 DDMTFFTPlan(f_min::Real, f_max::Real, nchans::Integer, tsamp::Real,
@@ -203,16 +209,16 @@ function plan_segments(n_out::Integer, ctx::Integer, max_len::Integer)
     end
 end
 
+_r2c_plan(n::Integer) = FFTW.plan_rfft(zeros(Float32, n); flags = FFTW.ESTIMATE, num_threads = 1)
+_c2r_plan(n::Integer) = FFTW.plan_brfft(zeros(ComplexF32, n ÷ 2 + 1), n;
+                                        flags = FFTW.ESTIMATE, num_threads = 1)
+
 function _geometry(p::DDMTFFTPlan, nfft::Int)
     get!(p.geometries, nfft) do
         nbins = nfft ÷ 2 + 1
         stride = cld(nbins, BRUTE_TILE) * BRUTE_TILE
         nact, ndm = nactive(p.model), ndms(p.model)
-        row = zeros(Float32, nfft)
-        crow = zeros(ComplexF32, nbins)
-        r2c = FFTW.plan_rfft(row; flags = FFTW.ESTIMATE, num_threads = 1)
-        c2r = FFTW.plan_brfft(crow, nfft; flags = FFTW.ESTIMATE, num_threads = 1)
-        Geometry(nfft, nbins, stride, r2c, c2r,
+        Geometry(nfft, nbins, stride, _r2c_plan(nfft), _c2r_plan(nfft),
                  zeros(Float32, stride, nact), zeros(Float32, stride, nact),
                  zeros(ComplexF32, stride, ndm),
                  [zeros(Float32, nfft) for _ in 1:p.ntasks],
