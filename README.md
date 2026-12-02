@@ -1,5 +1,8 @@
 # FourierDedispersion
 
+[![Tests](https://github.com/astrogewgaw/FourierDedispersion.jl/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/astrogewgaw/FourierDedispersion.jl/actions/workflows/tests.yml)
+[![Compare with dmt](https://github.com/astrogewgaw/FourierDedispersion.jl/actions/workflows/compare-dmt.yml/badge.svg?branch=main)](https://github.com/astrogewgaw/FourierDedispersion.jl/actions/workflows/compare-dmt.yml)
+
 Fourier-domain direct dedispersion (**DDMT-FFT**), following Bassa et al. (2022), A&A 657, A46. Each channel is shifted by its exact fractional dispersion delay as a phase ramp in the Fourier domain, so delays are never rounded to whole samples. A uniformly spaced run of DM trials is summed per frequency bin with a type-1 non-uniform FFT. The NUFFT uses the "exponential of semicircle" kernel of Barnett, Magland & af Klinteberg (2019), SIAM J. Sci. Comput. 41, C479. The design follows the `DDMTFFT` engine of [dmt](https://github.com/pravirkr/dmt), and its conventions match dmt's so the outputs can be compared.
 
 ```julia
