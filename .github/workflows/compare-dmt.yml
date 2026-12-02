@@ -31,16 +31,16 @@ jobs:
       DMT_CPU_ARCH: x86-64-v3
       DMT_GPU: "OFF"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: julia-actions/setup-julia@v2
+      - uses: julia-actions/setup-julia@v3
         with:
           version: "1"
 
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
 
       - name: Cache CondaPkg environment
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: scripts/.CondaPkg
           key: condapkg-${{ runner.os }}-${{ runner.arch }}-x86-64-v3-${{ hashFiles('scripts/CondaPkg.toml') }}
