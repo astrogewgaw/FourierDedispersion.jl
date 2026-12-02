@@ -17,3 +17,12 @@ method_used(plan)                # "nufft"
 - **Other keywords.** `kill_mask`, `guard` (sinc-interpolation context, default 64), `ntasks` (threads), and `max_spectra_bytes` / `max_segment` (long inputs run as overlap-save segments).
 
 Run with threads (`julia -t auto`). Benchmarks: `julia --project -t auto bench/bench.jl`.
+
+## Cross-check against dmt
+
+`scripts/compare_dmt.jl` runs dmt's `DDMTFFT` and this package on the same data and fails if they disagree. The cases cover linear and piecewise grids, both methods, `f_ref = f_max` and a kill mask. CI runs it on every push and pull request (`.github/workflows/compare-dmt.yml`). CondaPkg.jl builds `dmtlib` from source at a pinned commit (see `scripts/CondaPkg.toml`), so the first local run takes a few minutes:
+
+```sh
+julia --project=scripts -e 'using Pkg; Pkg.instantiate()'
+julia --project=scripts scripts/compare_dmt.jl
+```

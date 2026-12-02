@@ -1,7 +1,0 @@
-# Use the system Python (which must provide numpy and dmtlib) instead of a
-# CondaPkg-managed environment.
-[CondaPkg]
-backend = "Null"
-
-[PythonCall]
-exe = "python3"
