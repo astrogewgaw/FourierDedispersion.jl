@@ -1,6 +1,11 @@
 using FourierDedispersion
+using Random
 using Test
 
+const FD = FourierDedispersion
+
 @testset "FourierDedispersion.jl" begin
-    # Write your tests here.
+    include("test_utils.jl")
+    include("test_delays.jl")
+    include("test_nufft.jl")
 end
