@@ -1,0 +1,422 @@
+# DDMT-FFT: direct dedispersion in the Fourier domain (Bassa et al. 2022,
+# A&A 657, A46), with exact fractional delays. A uniform DM run is summed per
+# frequency bin with a type-1 NUFFT (dmt's DDMTFFT). Batch processing only.
+
+"Shortest uniform run of DM trials that the NUFFT sums under `method = :auto`."
+const MIN_NUFFT_RUN = 32
+"Bins per NUFFT work item, so that each DM column receives a contiguous block."
+const NUFFT_BINS = 16
+"Default cap on one segment's channel spectra, in bytes."
+const DEFAULT_MAX_SPECTRA_BYTES = 1 << 29
+
+struct NufftRun
+    run::UniformRun
+    plan::NUFFTType1
+end
+
+# FFT plans and buffers of one transform length.
+struct Geometry{R,C}
+    nfft::Int
+    nbins::Int
+    stride::Int                    # rows of the spectra: whole brute tiles
+    r2c::R
+    c2r::C
+    spec_re::Matrix{Float32}       # stride × nact
+    spec_im::Matrix{Float32}
+    out_spec::Matrix{ComplexF32}   # stride × ndm (column d: trial d)
+    rows::Vector{Vector{Float32}}  # per task: one real row of nfft
+    crows::Vector{Vector{ComplexF32}}  # per task: one complex row of nbins
+end
+
+"""
+    DDMTFFTPlan(f_min, f_max, nchans, tsamp, dms; kw...)
+    DDMTFFTPlan(f_min, f_max, nchans, tsamp, dm_min, dm_max, dm_step; kw...)
+    DDMTFFTPlan(model::DelayModel; kw...)
+
+A plan for direct dedispersion in the Fourier domain (FDD), with exact
+fractional delays. Each channel `c` is shifted by `offset + τ[d, c]` as a
+phase ramp,
+
+    Ỹ_d[k] = Σ_c X̃_c[k] exp(+2πi k τ[d, c] / N),
+
+which is band-limited interpolation rather than rounding each delay to a whole
+sample. Conventions follow [`DelayModel`](@ref).
+
+How the channels are summed in each bin, set by `method`:
+- `:brute` rotates every channel for every trial (O(ndm · nchans) per bin).
+  It works for any DM grid.
+- `:nufft` runs a type-1 NUFFT over every uniformly spaced run of trials
+  (O(nchans · w + ndm log ndm) per bin), accurate to `tolerance`. The other
+  trials use brute force. It throws if the grid has no uniform run to use.
+- `:auto` (the default) behaves as `:nufft` when some run has at least
+  $(MIN_NUFFT_RUN) trials, and as `:brute` otherwise.
+
+Keywords:
+- `f_ref` (default `f_min`), `kill_mask`, `guard` (default 64): see
+  [`DelayModel`](@ref).
+- `method` (default `:auto`).
+- `tolerance` (default 1e-6): target relative accuracy of the NUFFT.
+- `ntasks` (default `Threads.nthreads()`): number of parallel tasks.
+- `max_spectra_bytes`: memory cap on one segment's channel spectra. Longer
+  inputs are processed in overlap-save segments.
+- `max_segment`: optional upper bound on the transform length.
+
+Use [`dedisperse`](@ref) or [`dedisperse!`](@ref) to run it.
+"""
+mutable struct DDMTFFTPlan
+    model::DelayModel
+    method::Symbol             # :brute or :nufft (resolved)
+    tolerance::Float64
+    ntasks::Int
+    max_segment::Int
+    runs::Vector{NufftRun}
+    brute_dms::Vector{Int}
+    geometries::Dict{Int,Any}
+    brute_scratch::Vector{BruteScratch}
+end
+
+function DDMTFFTPlan(model::DelayModel; method::Symbol = :auto, tolerance::Real = 1e-6,
+                     ntasks::Integer = Threads.nthreads(),
+                     max_spectra_bytes::Integer = DEFAULT_MAX_SPECTRA_BYTES,
+                     max_segment::Union{Nothing,Integer} = nothing)
+    method in (:auto, :brute, :nufft) ||
+        throw(ArgumentError("unknown method :$method (use :auto, :brute or :nufft)"))
+    ntasks ≥ 1 || throw(ArgumentError("ntasks must be ≥ 1"))
+    resolved = resolve_method(method, model)
+    nufft_runs = NufftRun[]
+    by_nufft = falses(ndms(model))
+    if resolved === :nufft
+        plans = Dict{Int,NUFFTType1}()
+        for r in model.runs
+            _is_nufft_run(model, r, true) || continue
+            p = get!(() -> NUFFTType1(r.count, tolerance), plans, r.count)
+            push!(nufft_runs, NufftRun(r, p))
+            by_nufft[range(r)] .= true
+        end
+    end
+    brute_dms = findall(!, by_nufft)
+    ctx = context(model)
+    seg = max_segment_length(ctx, nactive(model), max_spectra_bytes)
+    max_segment === nothing || (seg = min(seg, Int(max_segment)))
+    return DDMTFFTPlan(model, resolved, Float64(tolerance), Int(ntasks), seg,
+                       nufft_runs, brute_dms, Dict{Int,Any}(),
+                       [BruteScratch() for _ in 1:ntasks])
+end
+
+DDMTFFTPlan(f_min::Real, f_max::Real, nchans::Integer, tsamp::Real,
+            dms::AbstractVector{<:Real}; f_ref::Real = f_min, kill_mask = nothing,
+            guard::Integer = 64, kw...) =
+    DDMTFFTPlan(DelayModel(f_min, f_max, nchans, tsamp, dms;
+                           f_ref, kill_mask, guard); kw...)
+
+DDMTFFTPlan(f_min::Real, f_max::Real, nchans::Integer, tsamp::Real,
+            dm_min::Real, dm_max::Real, dm_step::Real; kw...) =
+    DDMTFFTPlan(f_min, f_max, nchans, tsamp, linear_dm_grid(dm_min, dm_max, dm_step); kw...)
+
+function Base.show(io::IO, p::DDMTFFTPlan)
+    m = p.model
+    print(io, "DDMTFFTPlan($(m.nchans) chans, $(ndms(m)) DMs, method=$(method_used(p)), ",
+          "max_delay=$(m.max_delay), guard=$(m.guard))")
+end
+
+# Runs that the NUFFT sums: at least MIN_NUFFT_RUN trials, or the whole grid
+# when the NUFFT was asked for explicitly.
+_is_nufft_run(m::DelayModel, r::UniformRun, explicit::Bool) =
+    r.count ≥ MIN_NUFFT_RUN || (explicit && r.count == ndms(m) && r.count > 0)
+
+"""
+    resolve_method(method, model) -> :brute or :nufft
+
+Resolves `:auto` to `:nufft` when the grid has a uniform run that qualifies,
+and to `:brute` otherwise. An explicit `:nufft` needs at least one such run.
+"""
+function resolve_method(method::Symbol, m::DelayModel)
+    explicit = method === :nufft
+    any_run = any(r -> _is_nufft_run(m, r, explicit), m.runs)
+    if explicit && !any_run
+        throw(ArgumentError("method :nufft needs a uniformly spaced DM grid or uniform " *
+                            "runs of at least $MIN_NUFFT_RUN trials"))
+    end
+    method === :auto && return any_run ? :nufft : :brute
+    return method
+end
+
+"""
+    method_used(plan) -> String
+
+How the channels are summed: `"nufft"` (one uniform grid), `"piecewise_nufft"`
+(one NUFFT per uniform run, with the other trials by brute force) or
+`"brute"`.
+"""
+function method_used(p::DDMTFFTPlan)
+    isempty(p.runs) && return "brute"
+    return (length(p.runs) == 1 && isempty(p.brute_dms)) ? "nufft" : "piecewise_nufft"
+end
+
+"""
+    output_nsamps(plan, nsamps)
+
+Output samples per trial for an input of `nsamps` samples:
+`nsamps - plan.model.max_delay`, or 0 if that is negative.
+"""
+output_nsamps(p::DDMTFFTPlan, nsamps::Integer) = max(0, nsamps - p.model.max_delay)
+
+"Effective maximum delay in samples: offset + ceil(largest positive delay) + guard."
+max_delay(p::DDMTFFTPlan) = p.model.max_delay
+
+"""
+    suggested_nsamps(plan)
+
+An input length for which at least 80% of each transform is output. It is at
+least 4 × the context, rounded so that the transform length suits FFTW.
+"""
+function suggested_nsamps(p::DDMTFFTPlan)
+    c = max(context(p.model), 1)
+    return next_fft_size(5c) - c
+end
+
+# ---- segmentation (dmt ddmt_fft_common.hpp) ----
+
+"Longest transform whose channel spectra fit in `max_spectra_bytes`, but at least 8 × context."
+function max_segment_length(ctx::Integer, nchans::Integer, max_spectra_bytes::Integer)
+    cap = (max_spectra_bytes ÷ (max(nchans, 1) * 8)) * 2
+    return max(cap, 8 * max(ctx, 512))
+end
+
+"""
+    plan_segments(n_out, ctx, max_len) -> (nfft, hop, nseg)
+
+Overlap-save plan for `n_out` output samples with `ctx` samples of context per
+transform. It uses one transform when that fits `max_len`, and otherwise the
+fewest balanced segments that do.
+"""
+function plan_segments(n_out::Integer, ctx::Integer, max_len::Integer)
+    nseg = 1
+    while true
+        per = cld(n_out, nseg)
+        nfft = next_fft_size(per + ctx)
+        if nfft ≤ max_len || per ≤ 1
+            hop = nfft - ctx
+            return (nfft = nfft, hop = hop, nseg = cld(n_out, hop))
+        end
+        nseg += 1
+    end
+end
+
+function _geometry(p::DDMTFFTPlan, nfft::Int)
+    get!(p.geometries, nfft) do
+        nbins = nfft ÷ 2 + 1
+        stride = cld(nbins, BRUTE_TILE) * BRUTE_TILE
+        nact, ndm = nactive(p.model), ndms(p.model)
+        row = zeros(Float32, nfft)
+        crow = zeros(ComplexF32, nbins)
+        r2c = FFTW.plan_rfft(row; flags = FFTW.ESTIMATE, num_threads = 1)
+        c2r = FFTW.plan_brfft(crow, nfft; flags = FFTW.ESTIMATE, num_threads = 1)
+        Geometry(nfft, nbins, stride, r2c, c2r,
+                 zeros(Float32, stride, nact), zeros(Float32, stride, nact),
+                 zeros(ComplexF32, stride, ndm),
+                 [zeros(Float32, nfft) for _ in 1:p.ntasks],
+                 [zeros(ComplexF32, nbins) for _ in 1:p.ntasks])
+    end
+end
+
+# ---- public API ----
+
+"""
+    dedisperse!(out, plan, x) -> out
+
+Dedisperses the waterfall `x` (`nsamps × nchans`, time fastest) into `out`
+(`output_nsamps(plan, nsamps) × ndm`). Output sample `t` of trial `d` is
+
+    out[t, d] = Σ_c x_c(t + offset + τ[d, c])   (0-based t),
+
+where the sample `x_c(s)` at fractional time `s` is a band-limited
+interpolation of the series. The stream is taken as zero before its first
+sample, and the last `max_delay` samples supply the look-ahead.
+"""
+function dedisperse!(out::AbstractMatrix{Float32}, p::DDMTFFTPlan, x::AbstractMatrix{<:Real})
+    m = p.model
+    nsamps, nch = size(x)
+    nch == m.nchans || throw(DimensionMismatch("x has $nch channels, the plan $(m.nchans)"))
+    n_out = output_nsamps(p, nsamps)
+    size(out) == (n_out, ndms(m)) ||
+        throw(DimensionMismatch("out must be $(n_out) × $(ndms(m)), got $(size(out))"))
+    (n_out == 0 || ndms(m) == 0) && return out
+    ctx = context(m)
+    seg = plan_segments(n_out, ctx, p.max_segment)
+    g = _geometry(p, seg.nfft)
+    for s in 0:(seg.nseg - 1)
+        p0 = s * seg.hop                 # combined position of the row's first sample
+        cnt = min(seg.hop, n_out - p0)
+        _forward!(g, p, x, p0)
+        if !isempty(p.runs)
+            channel_sum_nufft!(g.out_spec, g.spec_re, g.spec_im, p, g.nbins, g.nfft)
+        end
+        channel_sum_brute!(g.out_spec, g.spec_re, g.spec_im, m, p.brute_dms,
+                           g.nbins, g.nfft, p.brute_scratch, p.ntasks)
+        _inverse!(out, g, p, p0, cnt)
+    end
+    return out
+end
+
+"""
+    dedisperse(plan, x) -> Matrix{Float32}
+    dedisperse(x, f_min, f_max, tsamp, dms; kw...)
+
+Allocating forms of [`dedisperse!`](@ref). The second builds a
+[`DDMTFFTPlan`](@ref) with `nchans = size(x, 2)`.
+"""
+function dedisperse(p::DDMTFFTPlan, x::AbstractMatrix{<:Real})
+    out = Matrix{Float32}(undef, output_nsamps(p, size(x, 1)), ndms(p.model))
+    return dedisperse!(out, p, x)
+end
+
+dedisperse(x::AbstractMatrix{<:Real}, f_min::Real, f_max::Real, tsamp::Real,
+           dms::AbstractVector{<:Real}; kw...) =
+    dedisperse(DDMTFFTPlan(f_min, f_max, size(x, 2), tsamp, dms; kw...), x)
+
+# ---- stages ----
+
+# Forward R2C of each active channel's row of combined positions
+# [p0, p0 + nfft). The combined series is `guard` zeros followed by x, then
+# zeros.
+function _forward!(g::Geometry, p::DDMTFFTPlan, x, p0::Int)
+    m = p.model
+    nsamps = size(x, 1)
+    guard = m.guard
+    _tforeach(nactive(m), p.ntasks) do a, tid
+        row = g.rows[tid]
+        crow = g.crows[tid]
+        c = m.active[a]
+        fill!(row, 0.0f0)
+        lo = max(p0, guard)                    # combined positions holding data
+        hi = min(p0 + g.nfft, guard + nsamps)
+        @inbounds for q in lo:(hi - 1)
+            row[q - p0 + 1] = Float32(x[q - guard + 1, c])
+        end
+        mul!(crow, g.r2c, row)
+        re, im = g.spec_re, g.spec_im
+        @inbounds for k in 1:g.nbins
+            re[k, a] = real(crow[k])
+            im[k, a] = imag(crow[k])
+        end
+    end
+    return g
+end
+
+# Inverse C2R of each DM column. Transform samples
+# [out_start, out_start + cnt) become output samples [p0, p0 + cnt).
+function _inverse!(out, g::Geometry, p::DDMTFFTPlan, p0::Int, cnt::Int)
+    g0 = out_start(p.model)
+    scale = Float32(1 / g.nfft)
+    _tforeach(ndms(p.model), p.ntasks) do d, tid
+        row = g.rows[tid]
+        crow = g.crows[tid]
+        @inbounds for k in 1:g.nbins
+            crow[k] = g.out_spec[k, d]
+        end
+        mul!(row, g.c2r, crow)
+        @inbounds for j in 1:cnt
+            out[p0 + j, d] = row[g0 + j] * scale
+        end
+    end
+    return out
+end
+
+# ---- NUFFT channel sum ----
+
+# For bin k and a run dm_d = dm0 + d ddm, the sum
+#
+#   Y(d) = Σ_c a_c exp(2πi d x_c),   x_c = k ddm rate_c / N,
+#
+# has a_c = X_c[k] exp(2πi k dm0 rate_c / N). Each strength is passed already
+# centred, i.e. also times exp(2πi half x_c). The strength phase advances by a
+# fixed step from bin to bin. It is anchored exactly in Float64 at the first
+# bin of each NUFFT_BINS group and then rotated in Float64.
+
+struct NufftScratch
+    l0::Vector{Int32}
+    u::Vector{Float32}
+    ar::Vector{Float32}
+    ai::Vector{Float32}
+    ph::Vector{ComplexF64}     # strength phasor per channel
+    st::Vector{ComplexF64}     # per-bin step per channel
+    y::Vector{ComplexF32}      # one run's modes
+    ybuf::Matrix{ComplexF32}   # NUFFT_BINS × ndm
+    grids::Vector{NUFFTScratch} # per run
+end
+
+function _nufft_scratch(p::DDMTFFTPlan)
+    nact = nactive(p.model)
+    maxc = maximum(r -> r.run.count, p.runs)
+    return NufftScratch(zeros(Int32, nact), zeros(Float32, nact), zeros(Float32, nact),
+                        zeros(Float32, nact), zeros(ComplexF64, nact), zeros(ComplexF64, nact),
+                        zeros(ComplexF32, maxc), zeros(ComplexF32, NUFFT_BINS, ndms(p.model)),
+                        [NUFFTScratch(r.plan) for r in p.runs])
+end
+
+"""
+    channel_sum_nufft!(out_spec, spec_re, spec_im, plan, nbins, nfft)
+
+Sets `out_spec[k, d]` for every trial `d` in the plan's NUFFT runs and every
+bin `k ∈ 1:nbins`. The result is the same channel sum as
+[`channel_sum_brute!`](@ref), accurate to `plan.tolerance`.
+"""
+function channel_sum_nufft!(out_spec::AbstractMatrix{ComplexF32}, spec_re::Matrix{Float32},
+                            spec_im::Matrix{Float32}, p::DDMTFFTPlan, nbins::Int, nfft::Int)
+    m = p.model
+    nact = nactive(m)
+    inv_n = 1 / nfft
+    nruns = length(p.runs)
+    # Per run and channel: x_c per bin (ddm rate_c / N), and the phase rate of
+    # a_c folded with the centring shift half · x_c (turns per bin).
+    xr = Matrix{Float64}(undef, nact, nruns)
+    sr = Matrix{Float64}(undef, nact, nruns)
+    for (q, nr) in enumerate(p.runs)
+        r = nr.run
+        shift = r.dm0 + nr.plan.half * r.ddm
+        for a in 1:nact
+            rt = m.rate[m.active[a]] * inv_n
+            xr[a, q] = r.ddm * rt
+            sr[a, q] = shift * rt
+        end
+    end
+    ntasks = p.ntasks
+    scratch = [_nufft_scratch(p) for _ in 1:min(ntasks, cld(nbins, NUFFT_BINS))]
+    _tforeach(cld(nbins, NUFFT_BINS), length(scratch)) do gi, tid
+        s = scratch[tid]
+        k0 = (gi - 1) * NUFFT_BINS          # 0-based first bin of the group
+        nk = min(NUFFT_BINS, nbins - k0)
+        for (q, nr) in enumerate(p.runs)
+            plan = nr.plan
+            nf, hw = Float64(plan.nf), 0.5 * plan.w
+            @inbounds for a in 1:nact
+                s0, c0 = sincospi(2 * wrap_turns(k0 * sr[a, q]))
+                s1, c1 = sincospi(2 * wrap_turns(sr[a, q]))
+                s.ph[a] = ComplexF64(c0, s0)
+                s.st[a] = ComplexF64(c1, s1)
+            end
+            y = view(s.y, 1:nr.run.count)
+            for b in 1:nk
+                k = k0 + b - 1
+                @inbounds for a in 1:nact
+                    s.l0[a], s.u[a] = locate(k * xr[a, q], nf, hw)
+                    ph = s.ph[a]
+                    xre, xim = spec_re[k + 1, a], spec_im[k + 1, a]
+                    s.ar[a] = Float32(xre * real(ph) - xim * imag(ph))
+                    s.ai[a] = Float32(xre * imag(ph) + xim * real(ph))
+                    s.ph[a] = ph * s.st[a]
+                end
+                nufft1_points!(y, plan, s.l0, s.u, s.ar, s.ai, s.grids[q])
+                @inbounds for (i, d) in enumerate(range(nr.run))
+                    s.ybuf[b, d] = y[i]
+                end
+            end
+        end
+        # One contiguous block of nk bins per DM column.
+        @inbounds for nr in p.runs, d in range(nr.run), b in 1:nk
+            out_spec[k0 + b, d] = s.ybuf[b, d]
+        end
+    end
+    return out_spec
+end

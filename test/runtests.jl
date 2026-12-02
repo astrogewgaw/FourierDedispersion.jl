@@ -8,4 +8,5 @@ const FD = FourierDedispersion
     include("test_utils.jl")
     include("test_delays.jl")
     include("test_nufft.jl")
+    include("test_ddmtfft.jl")
 end
