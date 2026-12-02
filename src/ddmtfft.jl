@@ -32,12 +32,15 @@ struct Geometry{R,C}
 end
 
 """
-    DDMTFFTPlan(f_min, f_max, nchans, tsamp, dms; kw...)
-    DDMTFFTPlan(f_min, f_max, nchans, tsamp, dm_min, dm_max, dm_step; kw...)
+    DDMTFFTPlan(fₕ, Δf, nf, δt, dms; kw...)
+    DDMTFFTPlan(fₕ, Δf, nf, δt, dmₗ, dmₕ, δdm; kw...)
     DDMTFFTPlan(model::DelayModel; kw...)
 
 A plan for direct dedispersion in the Fourier domain (FDD), with exact
-fractional delays. Each channel `c` is shifted by `offset + τ[d, c]` as a
+fractional delays, of `nf` channels sampled every `δt` seconds, at each DM in
+`dms` (pc cm⁻³), or on the linear grid `dmₗ:δdm:dmₕ`. Channel `c` is centred
+at `fₕ - (c - 1) * Δf / nf` MHz, so `fₕ` is the centre of the highest channel
+and `Δf` is the total bandwidth. Each channel `c` is shifted by `offset + τ[d, c]` as a
 phase ramp,
 
     Ỹ_d[k] = Σ_c X̃_c[k] exp(+2πi k τ[d, c] / N),
@@ -55,7 +58,7 @@ How the channels are summed in each bin, set by `method`:
   $(MIN_NUFFT_RUN) trials, and as `:brute` otherwise.
 
 Keywords:
-- `f_ref` (default `f_min`), `kill_mask`, `guard` (default 64): see
+- `f_ref` (default `fₕ`), `kill_mask`, `guard` (default 64): see
   [`DelayModel`](@ref).
 - `method` (default `:auto`).
 - `tolerance` (default 1e-6): target relative accuracy of the NUFFT.
@@ -64,7 +67,7 @@ Keywords:
   inputs are processed in overlap-save segments.
 - `max_segment`: optional upper bound on the transform length.
 
-Use [`dedisperse`](@ref) or [`dedisperse!`](@ref) to run it.
+Use [`fftdd`](@ref) or [`fftdd!`](@ref) to run it.
 """
 struct DDMTFFTPlan{P,G<:Geometry}
     model::DelayModel
@@ -109,19 +112,18 @@ function DDMTFFTPlan(model::DelayModel; method::Symbol = :auto, tolerance::Real 
                             [BruteScratch() for _ in 1:ntasks])
 end
 
-DDMTFFTPlan(f_min::Real, f_max::Real, nchans::Integer, tsamp::Real,
-            dms::AbstractVector{<:Real}; f_ref::Real = f_min, kill_mask = nothing,
+DDMTFFTPlan(fₕ::Real, Δf::Real, nf::Integer, δt::Real,
+            dms::AbstractVector{<:Real}; f_ref::Real = fₕ, kill_mask = nothing,
             guard::Integer = 64, kw...) =
-    DDMTFFTPlan(DelayModel(f_min, f_max, nchans, tsamp, dms;
-                           f_ref, kill_mask, guard); kw...)
+    DDMTFFTPlan(DelayModel(fₕ, Δf, nf, δt, dms; f_ref, kill_mask, guard); kw...)
 
-DDMTFFTPlan(f_min::Real, f_max::Real, nchans::Integer, tsamp::Real,
-            dm_min::Real, dm_max::Real, dm_step::Real; kw...) =
-    DDMTFFTPlan(f_min, f_max, nchans, tsamp, linear_dm_grid(dm_min, dm_max, dm_step); kw...)
+DDMTFFTPlan(fₕ::Real, Δf::Real, nf::Integer, δt::Real,
+            dmₗ::Real, dmₕ::Real, δdm::Real; kw...) =
+    DDMTFFTPlan(fₕ, Δf, nf, δt, linear_dm_grid(dmₗ, dmₕ, δdm); kw...)
 
 function Base.show(io::IO, p::DDMTFFTPlan)
     m = p.model
-    print(io, "DDMTFFTPlan($(m.nchans) chans, $(ndms(m)) DMs, method=$(method_used(p)), ",
+    print(io, "DDMTFFTPlan($(m.nf) channels, $(ndms(m)) DMs, method=$(method_used(p)), ",
           "max_delay=$(m.max_delay), guard=$(m.guard))")
 end
 
@@ -159,24 +161,30 @@ function method_used(p::DDMTFFTPlan)
     return (length(p.runs) == 1 && isempty(p.brute_dms)) ? "nufft" : "piecewise_nufft"
 end
 
-"""
-    output_nsamps(plan, nsamps)
+"""Number of DM trials in `plan`."""
+ndms(p::DDMTFFTPlan) = ndms(p.model)
 
-Output samples per trial for an input of `nsamps` samples:
-`nsamps - plan.model.max_delay`, or 0 if that is negative.
+"""DMs (pc cm⁻³) of the trials in `plan`, one per output column."""
+dms(p::DDMTFFTPlan) = dms(p.model)
+
 """
-output_nsamps(p::DDMTFFTPlan, nsamps::Integer) = max(0, nsamps - p.model.max_delay)
+    nsamples(plan, nt)
+
+Number of output samples per trial from `nt` input samples:
+`nt - max_delay(plan)`, or 0 if that is negative.
+"""
+nsamples(p::DDMTFFTPlan, nt::Integer) = max(0, nt - p.model.max_delay)
 
 "Effective maximum delay in samples: offset + ceil(largest positive delay) + guard."
 max_delay(p::DDMTFFTPlan) = p.model.max_delay
 
 """
-    suggested_nsamps(plan)
+    suggested_nt(plan)
 
 An input length for which at least 80% of each transform is output. It is at
 least 4 × the context, rounded so that the transform length suits FFTW.
 """
-function suggested_nsamps(p::DDMTFFTPlan)
+function suggested_nt(p::DDMTFFTPlan)
     c = max(context(p.model), 1)
     return next_fft_size(5c) - c
 end
@@ -229,22 +237,30 @@ end
 # ---- public API ----
 
 """
-    dedisperse!(out, plan, x) -> out
+    fftdd!(out, I, plan) -> out
 
-Dedisperses the waterfall `x` (`nsamps × nchans`, time fastest) into `out`
-(`output_nsamps(plan, nsamps) × ndm`). Output sample `t` of trial `d` is
+Dedisperses the `nf × nt` dynamic spectrum `I` (highest channel first) into
+`out`, an `nsamples(plan, nt) × ndms(plan)` `Float32` matrix, with each column
+the time series at one DM. Output sample `t` of trial `d` is
 
     out[t, d] = Σ_c x_c(t + offset + τ[d, c])   (0-based t),
 
 where the sample `x_c(s)` at fractional time `s` is a band-limited
-interpolation of the series. The stream is taken as zero before its first
+interpolation of channel `c`. The stream is taken as zero before its first
 sample, and the last `max_delay` samples supply the look-ahead.
+
+Each channel is read as a contiguous series, so `I` is used as is when it is a
+lazy transpose of time-first `nt × nf` data (`transpose(It)`, `It'` or a
+`PermutedDimsArray`), and copied to that layout otherwise.
 """
-function dedisperse!(out::AbstractMatrix{Float32}, p::DDMTFFTPlan, x::AbstractMatrix{<:Real})
+fftdd!(out::AbstractMatrix{Float32}, I::AbstractMatrix{<:Real}, p::DDMTFFTPlan) =
+    _fftdd!(out, timefirst(I), p)
+
+function _fftdd!(out::AbstractMatrix{Float32}, x::AbstractMatrix{<:Real}, p::DDMTFFTPlan)
     m = p.model
     nsamps, nch = size(x)
-    nch == m.nchans || throw(DimensionMismatch("x has $nch channels, the plan $(m.nchans)"))
-    n_out = output_nsamps(p, nsamps)
+    nch == m.nf || throw(DimensionMismatch("I has $nch channels, the plan $(m.nf)"))
+    n_out = nsamples(p, nsamps)
     size(out) == (n_out, ndms(m)) ||
         throw(DimensionMismatch("out must be $(n_out) × $(ndms(m)), got $(size(out))"))
     (n_out == 0 || ndms(m) == 0) && return out
@@ -266,20 +282,20 @@ function dedisperse!(out::AbstractMatrix{Float32}, p::DDMTFFTPlan, x::AbstractMa
 end
 
 """
-    dedisperse(plan, x) -> Matrix{Float32}
-    dedisperse(x, f_min, f_max, tsamp, dms; kw...)
+    fftdd(I, plan) -> Matrix{Float32}
+    fftdd(I, fₕ, Δf, δt, dms; kw...)
 
-Allocating forms of [`dedisperse!`](@ref). The second builds a
-[`DDMTFFTPlan`](@ref) with `nchans = size(x, 2)`.
+Allocating forms of [`fftdd!`](@ref). The second builds a
+[`DDMTFFTPlan`](@ref) with `nf = size(I, 1)`.
 """
-function dedisperse(p::DDMTFFTPlan, x::AbstractMatrix{<:Real})
-    out = Matrix{Float32}(undef, output_nsamps(p, size(x, 1)), ndms(p.model))
-    return dedisperse!(out, p, x)
+function fftdd(I::AbstractMatrix{<:Real}, p::DDMTFFTPlan)
+    out = Matrix{Float32}(undef, nsamples(p, size(I, 2)), ndms(p))
+    return fftdd!(out, I, p)
 end
 
-dedisperse(x::AbstractMatrix{<:Real}, f_min::Real, f_max::Real, tsamp::Real,
-           dms::AbstractVector{<:Real}; kw...) =
-    dedisperse(DDMTFFTPlan(f_min, f_max, size(x, 2), tsamp, dms; kw...), x)
+fftdd(I::AbstractMatrix{<:Real}, fₕ::Real, Δf::Real, δt::Real,
+      dms::AbstractVector{<:Real}; kw...) =
+    fftdd(I, DDMTFFTPlan(fₕ, Δf, size(I, 1), δt, dms; kw...))
 
 # ---- stages ----
 

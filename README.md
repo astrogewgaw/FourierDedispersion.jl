@@ -35,22 +35,25 @@ in the Julia REPL.
 ```julia
 using FourierDedispersion
 
-# x: an nt × nf waterfall (time first), with the lowest frequency channel first.
-# f_min, f_max: edges of the band (MHz), tsamp: sampling time (s).
+# I: an nf × nt dynamic spectrum, with the highest frequency channel first.
+# fₕ: centre of the highest channel (MHz), Δf: total bandwidth (MHz),
+# δt: sampling time (s).
 
-plan = DDMTFFTPlan(f_min, f_max, nf, tsamp, dmₗ, dmₕ, δdm)  # linear DM grid
-DMT = dedisperse(plan, x)                                   # one column per DM
-dedisperse!(DMT, plan, x)                                   # in place
+DMT = fftdd(I, fₕ, Δf, δt, dms)                  # one column per DM
+
+plan = DDMTFFTPlan(fₕ, Δf, nf, δt, dmₗ, dmₕ, δdm)  # linear DM grid
+DMT = fftdd(I, plan)                             # nsamples(plan, nt) × ndms(plan)
+fftdd!(DMT, I, plan)                             # in place
 ```
 
-A plan holds the delays, the FFT plans and the buffers, so build it once to dedisperse data repeatedly with the same parameters. An explicit list of trial DMs also works, `DDMTFFTPlan(f_min, f_max, nf, tsamp, dms)`, and so does a one-off call, `dedisperse(x, f_min, f_max, tsamp, dms)`.
+A plan holds the delays, the FFT plans and the buffers, so build it once to dedisperse data repeatedly with the same parameters. An explicit list of trial DMs also works, `DDMTFFTPlan(fₕ, Δf, nf, δt, dms)`. These conventions are shared with [**`DirectDedispersion.jl`**][directdedispersion] and its sibling packages.
 
-Channel $c$ is centred at $f_{\min} + (c - \frac{1}{2})\,\delta f$, and the delays are measured from the reference frequency `f_ref`, which defaults to `f_min`. The dispersion constant is `1 / 2.41e-4` MHz² pc⁻¹ cm³ s, as in TEMPO2 and `dmt`. The output is an `output_nsamps(plan, nt) × ndms` matrix, so each DM's time series is a contiguous column. It has `nt - max_delay(plan)` samples: the dispersion sweep, plus `guard` samples of look-ahead for the interpolation. The data is taken as zero before its first sample.
+Channel $c$ is centred at $f_h - (c - 1)\,\Delta f / n_f$, and the delays are measured from the reference frequency `f_ref`, which defaults to `fₕ`, so output sample $t$ is the arrival time at the top of the band. The dispersion constant is `1 / 2.41e-4` MHz² pc⁻¹ cm³ s, as in TEMPO2 and `dmt`. The output is an `nsamples(plan, nt) × ndms(plan)` matrix, so each DM's time series is a contiguous column; `dms(plan)` gives the DMs. It has `nt - max_delay(plan)` samples: the dispersion sweep, plus `guard` samples of look-ahead for the interpolation. The data is taken as zero before its first sample.
 
-The waterfall is stored time-first so that each channel's samples are contiguous. If your data is an `nf × nt` matrix with the highest channel first, as in [**`DirectDedispersion.jl`**][directdedispersion], pass it as a lazy view and no copy is made:
+Each channel's samples are read as a contiguous series, so `I` is copied to a time-first layout first. If your data is already stored time-first, as an `nt × nf` matrix `It`, pass it as a lazy transpose and no copy is made:
 
 ```julia
-DMT = dedisperse(plan, view(transpose(I), :, nf:-1:1))
+DMT = fftdd(transpose(It), plan)
 ```
 
 The `method` keyword chooses how the channels are summed in each frequency bin:
@@ -74,7 +77,7 @@ julia --project -t auto bench/bench.jl
 
 ## Comparison with `dmt`
 
-Every change is checked against the `DDMTFFT` engine in [**`dmt`**][dmt]. Both run on the same data, and their outputs agree to within $3 \times 10^{-6}$ of the peak. The cases cover linear and piecewise-uniform DM grids, brute force and the NUFFT, both reference frequencies and a kill mask. The check runs on CI. To run it locally, use the script in `scripts/`. There, [**`CondaPkg.jl`**][condapkg] builds `dmt` from source at a pinned commit, so the first run takes a few minutes:
+Every change is checked against the `DDMTFFT` engine in [**`dmt`**][dmt]. Both run on the same data, and their outputs agree to within $3 \times 10^{-6}$ of the peak. The cases cover linear and piecewise-uniform DM grids, brute force and the NUFFT, both reference frequencies and a kill mask. `dmt` takes the band as its edges, with the lowest channel first, so the script converts between the two conventions. The check runs on CI. To run it locally, use the script in `scripts/`. There, [**`CondaPkg.jl`**][condapkg] builds `dmt` from source at a pinned commit, so the first run takes a few minutes:
 
 ```bash
 julia --project=scripts -e 'using Pkg; Pkg.instantiate()'

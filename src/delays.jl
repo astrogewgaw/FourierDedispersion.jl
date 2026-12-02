@@ -14,21 +14,24 @@ end
 Base.range(r::UniformRun) = r.first:(r.first + r.count - 1)
 
 """
-    DelayModel(f_min, f_max, nchans, tsamp, dms; f_ref = f_min, kill_mask = nothing, guard = 64)
+    DelayModel(fₕ, Δf, nf, δt, dms; f_ref = fₕ, kill_mask = nothing, guard = 64)
 
 Exact fractional dispersion delays for one band and DM grid. All values are in
 Float64.
 
-Channel `c` (1-based) is centred at `f_min + (c - 1/2) Δf`, with
-`Δf = (f_max - f_min) / nchans`. Its delay rate in samples per pc/cm³ is
-`rate[c] = KDM (f_c⁻² - f_ref⁻²) / tsamp`, which is negative above `f_ref`.
-Trial `d` delays channel `c` by `τ[d, c] = dm[d] * rate[c]`. The dedispersed
-series is
+Channel `c` (`1 ≤ c ≤ nf`) is centred at `fₕ - (c - 1) * Δf / nf` MHz, so `fₕ`
+is the centre of the highest channel (the first row of the data) and `Δf` is
+the total bandwidth; `δt` is the sampling time in seconds. The delay rate of
+channel `c`, in samples per pc cm⁻³, is `rate[c] = KDM (f_c⁻² - f_ref⁻²) / δt`,
+which is negative above `f_ref`. Trial `d` delays channel `c` by
+`τ[d, c] = dm[d] * rate[c]`. The dedispersed series is
 
     y_d(t) = Σ_c x_c(t + offset + τ[d, c]),
 
 where `offset = ceil(max(0, -min τ))` is computed over all channels, as dmt's
-`DDMTPlan::get_time_offset()` does.
+`DDMTPlan::get_time_offset()` does. With the default `f_ref = fₕ`, no channel
+is ahead of the reference, so `offset = 0` and output sample `t` is the arrival
+time at `fₕ`, as in the sibling packages.
 
 The grid is split into maximal uniformly spaced runs (see [`UniformRun`](@ref)).
 Each trial of a run is snapped to exactly `dm0 + i * ddm`. The NUFFT needs
@@ -38,10 +41,10 @@ agree.
 `kill_mask[c]` false (or 0) leaves channel `c` out of the sum.
 """
 struct DelayModel
-    f_min::Float64
-    f_max::Float64
-    nchans::Int
-    tsamp::Float64
+    fₕ::Float64
+    Δf::Float64
+    nf::Int
+    δt::Float64
     f_ref::Float64
     dm::Vector{Float64}
     rate::Vector{Float64}
@@ -53,29 +56,30 @@ struct DelayModel
     max_delay::Int     # offset + ceil(largest positive τ) + guard
 end
 
-function DelayModel(f_min::Real, f_max::Real, nchans::Integer, tsamp::Real,
+function DelayModel(fₕ::Real, Δf::Real, nf::Integer, δt::Real,
                     dms::AbstractVector{<:Real};
-                    f_ref::Real = f_min, kill_mask = nothing, guard::Integer = 64)
-    f_min < f_max || throw(ArgumentError("f_min must be < f_max"))
-    nchans ≥ 1 || throw(ArgumentError("nchans must be ≥ 1"))
-    tsamp > 0 || throw(ArgumentError("tsamp must be > 0"))
+                    f_ref::Real = fₕ, kill_mask = nothing, guard::Integer = 64)
+    nf ≥ 1 || throw(ArgumentError("need at least one channel, got nf = $nf"))
+    Δf > 0 || throw(ArgumentError("bandwidth must be positive, got Δf = $Δf"))
+    δt > 0 || throw(ArgumentError("sampling time must be positive, got δt = $δt"))
     f_ref > 0 || throw(ArgumentError("f_ref must be > 0"))
     guard ≥ 0 || throw(ArgumentError("guard must be ≥ 0"))
+    fₗ = fₕ - (nf - 1) * Δf / nf
+    fₗ > 0 || throw(ArgumentError("lowest channel frequency must be positive, got $fₗ MHz"))
     dm = Float64.(collect(dms))
     all(v -> isfinite(v) && v ≥ 0, dm) ||
         throw(ArgumentError("DM trials must be finite and ≥ 0"))
 
-    fmin, fmax, fref = Float64(f_min), Float64(f_max), Float64(f_ref)
-    df = (fmax - fmin) / nchans
-    k = KDM / Float64(tsamp)
+    fh, bw, fref = Float64(fₕ), Float64(Δf), Float64(f_ref)
+    k = KDM / Float64(δt)
     inv_ref = 1 / (fref * fref)
-    rate = [k * (1 / (f * f) - inv_ref) for f in (fmin + (c - 0.5) * df for c in 1:nchans)]
+    rate = [k * (1 / (f * f) - inv_ref) for f in (fh - (c - 1) * bw / nf for c in 1:nf)]
 
     active = if kill_mask === nothing
-        collect(1:nchans)
+        collect(1:nf)
     else
-        length(kill_mask) == nchans ||
-            throw(ArgumentError("kill_mask must have nchans = $nchans entries"))
+        length(kill_mask) == nf ||
+            throw(ArgumentError("kill_mask must have nf = $nf entries"))
         findall(!iszero, kill_mask)
     end
 
@@ -83,8 +87,8 @@ function DelayModel(f_min::Real, f_max::Real, nchans::Integer, tsamp::Real,
 
     lo, hi = isempty(dm) ? (0.0, 0.0) : extrema(dm)
     # The most negative delay: channels above f_ref at the largest DM (the
-    # top channel's rate is the smallest), else none.
-    rtop = rate[end]
+    # highest channel's rate is the smallest), else none.
+    rtop = minimum(rate)
     most_negative = rtop < 0 ? hi * rtop : lo * rtop
     offset = Int(ceil(max(0.0, -most_negative)))
 
@@ -96,18 +100,18 @@ function DelayModel(f_min::Real, f_max::Real, nchans::Integer, tsamp::Real,
     end
     max_tau = hi * max(max_pos, max_neg)
     max_delay = offset + Int(ceil(hi * max_pos)) + guard
-    return DelayModel(fmin, fmax, Int(nchans), Float64(tsamp), fref, dm, rate,
+    return DelayModel(fh, bw, Int(nf), Float64(δt), fref, dm, rate,
                       active, runs, max_tau, offset, Int(guard), max_delay)
 end
 
 """
-    DelayModel(f_min, f_max, nchans, tsamp, dm_min, dm_max, dm_step; kw...)
+    DelayModel(fₕ, Δf, nf, δt, dmₗ, dmₕ, δdm; kw...)
 
-Linear DM grid `dm_min, dm_min + dm_step, …` up to `dm_max`.
+Linear DM grid `dmₗ, dmₗ + δdm, …` up to `dmₕ`.
 """
-function DelayModel(f_min::Real, f_max::Real, nchans::Integer, tsamp::Real,
-                    dm_min::Real, dm_max::Real, dm_step::Real; kw...)
-    return DelayModel(f_min, f_max, nchans, tsamp, linear_dm_grid(dm_min, dm_max, dm_step); kw...)
+function DelayModel(fₕ::Real, Δf::Real, nf::Integer, δt::Real,
+                    dmₗ::Real, dmₕ::Real, δdm::Real; kw...)
+    return DelayModel(fₕ, Δf, nf, δt, linear_dm_grid(dmₗ, dmₕ, δdm); kw...)
 end
 
 """
@@ -123,6 +127,7 @@ function linear_dm_grid(dm_min::Real, dm_max::Real, dm_step::Real)
 end
 
 ndms(m::DelayModel) = length(m.dm)
+dms(m::DelayModel) = m.dm
 nactive(m::DelayModel) = length(m.active)
 
 @inline tau(m::DelayModel, d::Integer, c::Integer) = m.dm[d] * m.rate[c]

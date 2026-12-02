@@ -6,11 +6,14 @@
 #   julia --project=scripts -e 'using Pkg; Pkg.instantiate()'
 #   julia --project=scripts scripts/compare_dmt.jl
 #
-# A cold dmt `execute()` on a waterfall outputs the same samples as
-# `dedisperse` (output length nsamps - max_delay, same time reference), so the
-# two should agree to float rounding (NUFFT: to its tolerance). The script
-# exits with status 1 if any case disagrees.
-using FourierDedispersion: DDMTFFTPlan, dedisperse, linear_dm_grid, method_used
+# A cold dmt `execute()` on a waterfall outputs the same samples as `fftdd`
+# (output length nsamps - max_delay, same time reference), so the two should
+# agree to float rounding (NUFFT: to its tolerance). dmt takes the band as its
+# edges with the lowest channel first, and delays relative to `f_min` by
+# default; the Julia side is given the same band as `fₕ`, `Δf`, the channels
+# highest first, and `f_ref = f_min`. The script exits with status 1 if any
+# case disagrees.
+using FourierDedispersion: DDMTFFTPlan, fftdd, linear_dm_grid, method_used
 using PythonCall: pyconvert, pyimport
 using Random: Xoshiro
 
@@ -52,19 +55,22 @@ function main()
         wf = np.ascontiguousarray(np.asarray(x).T)
 
         pykw = Dict{Symbol,Any}(:method => kw.method, :guard => kw.guard, :nthreads => 4)
-        jlkw = Dict{Symbol,Any}(:method => Symbol(kw.method), :guard => kw.guard)
+        jlkw = Dict{Symbol,Any}(:method => Symbol(kw.method), :guard => kw.guard, :f_ref => F_MIN)
         if haskey(kw, :f_ref)
             pykw[:f_ref] = kw.f_ref
             jlkw[:f_ref] = kw.f_ref
         end
         if haskey(kw, :kill_mask)
             pykw[:kill_mask] = np.asarray(UInt8.(kw.kill_mask))
-            jlkw[:kill_mask] = kw.kill_mask
+            jlkw[:kill_mask] = reverse(kw.kill_mask)
         end
         eng = dmtlib.DDMTFFT(F_MIN, F_MAX, nchans, TSAMP, np.asarray(Float32.(dms)); pykw...)
         ref = permutedims(pyconvert(Matrix{Float32}, eng.execute(wf)))  # nout × ndm
-        p = DDMTFFTPlan(F_MIN, F_MAX, nchans, TSAMP, dms; jlkw...)
-        y = dedisperse(p, x)
+        # The same band and data, highest channel first, as an nf × nt view.
+        Δf = F_MAX - F_MIN
+        fₕ = F_MAX - Δf / 2nchans
+        p = DDMTFFTPlan(fₕ, Δf, nchans, TSAMP, dms; jlkw...)
+        y = fftdd(transpose(view(x, :, nchans:-1:1)), p)
 
         used = method_used(p)
         dmt_used = pyconvert(String, eng.method_used)
