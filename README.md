@@ -75,6 +75,34 @@ The forward transforms, the channel sums and the inverse transforms are all SIMD
 julia --project -t auto bench/bench.jl
 ```
 
+## Example
+
+Here is the time series of **FRB 010724**, the [**Lorimer burst**](https://doi.org/10.1126/science.1147532), at its DM of 375 pc cm$^{-3}$. It is one of 201 trial DMs, from 275 to 475 pc cm$^{-3}$, dedispersed together by `FourierDedispersion.jl`:
+
+<br/>
+
+![Plot: Dedispersed time series of FRB 010724 via FourierDedispersion.jl](./assets/frb010724_fftdd.png)
+
+The data are 2 seconds around the burst from beam 7 of the Parkes multibeam receiver, which recorded 96 channels of 3 MHz, from 1230 to 1518 MHz, with 1-bit samples every millisecond. The burst saturated the digitisers in beam 6, the brightest, so beam 7 is used instead. The data come from the [**Parkes archival FRB data**](https://dmc.datacentral.org.au/dataset/parkes-frbs-archival-data) released by Evan Keane, and are included in this package, whose tests also run on them, as a SIGPROC filterbank file [**here**](./test/data/frb010724.fil):
+
+```julia
+using FourierDedispersion
+
+# Skip the SIGPROC header: the data are 2000 samples of 96 8-bit channels.
+data = read("test/data/frb010724.fil")
+I = reshape(data[end-96*2000+1:end], 96, :)
+plan = DDMTFFTPlan(1516.5, 288.0, 96, 1e-3, collect(275.0:1.0:475.0))
+DMT = fftdd(I, plan)                               # one column per DM
+ts = DMT[:, findfirst(==(375.0), dms(plan))]
+```
+
+The plot can be made again with [**this script**](./scripts/plot/plot_example.jl):
+
+```bash
+julia --project=scripts/plot -e 'using Pkg; Pkg.instantiate()'
+julia --project=scripts/plot scripts/plot/plot_example.jl
+```
+
 ## Comparison with `dmt`
 
 Every change is checked against the `DDMTFFT` engine in [**`dmt`**][dmt]. Both run on the same data, and their outputs agree to within $3 \times 10^{-6}$ of the peak. The cases cover linear and piecewise-uniform DM grids, brute force and the NUFFT, both reference frequencies and a kill mask. `dmt` takes the band as its edges, with the lowest channel first, so the script converts between the two conventions. The check runs on CI. To run it locally, use the script in `scripts/`. There, [**`CondaPkg.jl`**][condapkg] builds `dmt` from source at a pinned commit, so the first run takes a few minutes:
