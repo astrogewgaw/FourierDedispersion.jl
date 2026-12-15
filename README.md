@@ -6,7 +6,6 @@
 ![License][license]
 ![GitHub Stars][stars]
 [![Gitmoji Badge][gitmoji_badge]][gitmoji]
-[![Tests][tests_badge]][tests]
 
 <br/>
 </div>
@@ -24,7 +23,7 @@ The sum over channels costs $N_\nu N_{\mathrm{DM}}$ operations per frequency bin
 Install it by typing and running:
 
 ```bash
-] add https://github.com/astrogewgaw/FourierDedispersion.jl
+] add FourierDedispersion
 ```
 
 in the Julia REPL.
@@ -76,24 +75,24 @@ julia --project -t auto bench/bench.jl
 
 ## The shared API
 
-`FourierDedispersion` is built on [**`DedispersionBase.jl`**](../DedispersionBase), and has the same API as its sibling packages: only the names, `fftdd` and `DDMTFFTPlan`, and the keywords of the plan change. Every form takes either a plain `nf × nt` matrix `I`, with the centre of its highest channel `fₕ` and its total bandwidth `Δf` (both in MHz) and its sampling time `δt` (in seconds), or a TimeDomainData `DynamicSpectrum` `spec`, which carries them, in either channel order. The latter returns `DMTransform`s, with their start time, sampling time and reference frequency set.
+`FourierDedispersion` is built on [**`DedispersionBase.jl`**](https://github.com/astrogewgaw/DedispersionBase.jl), and has the same API as its sibling packages: only the names, `fftdd` and `DDMTFFTPlan`, and the keywords of the plan change. Every form takes either a plain `nf × nt` matrix `I`, with the centre of its highest channel `fₕ` and its total bandwidth `Δf` (both in MHz) and its sampling time `δt` (in seconds), or a TimeDomainData `DynamicSpectrum` `spec`, which carries them, in either channel order. The latter returns `DMTransform`s, with their start time, sampling time and reference frequency set.
 
 ```julia
 plan = DDMTFFTPlan(fₕ, Δf, nf, δt, dms; kw...)             # any vector of DMs (pc cm⁻³)
-plan = DDMTFFTPlan(fₕ, Δf, nf, δt, dmₗ, dmₕ, ndms; kw...)   # ndms DMs evenly spaced from dmₗ to dmₕ
-plan = DDMTFFTPlan(spec, dms; kw...)                        # the band and sampling of a DynamicSpectrum
+plan = DDMTFFTPlan(fₕ, Δf, nf, δt, dmₗ, dmₕ, ndms; kw...)  # ndms DMs evenly spaced from dmₗ to dmₕ
+plan = DDMTFFTPlan(spec, dms; kw...)                       # the band and sampling of a DynamicSpectrum
 
-out = fftdd(I, plan)                                 # I: nf × nt, highest frequency first
-out = fftdd(I, fₕ, Δf, δt, dms; kw...)                   # building the plan on the way
+out = fftdd(I, plan)                                       # I: nf × nt, highest frequency first
+out = fftdd(I, fₕ, Δf, δt, dms; kw...)                     # building the plan on the way
 out = fftdd(I, fₕ, Δf, δt, dmₗ, dmₕ, ndms; kw...)
-dmt = fftdd(spec, plan)                              # a DMTransform
+dmt = fftdd(spec, plan)                                    # a DMTransform
 dmt = fftdd(spec, dms; kw...)
 dmt = fftdd(spec, dmₗ, dmₕ, ndms; kw...)
-fftdd!(out, …)                                       # in place, for every form above
+fftdd!(out, …)                                             # in place, for every form above
 
-sd = Dedisperser(plan)                             # a stream, block by block
-out = process!(sd, block)                          # every output sample now ready
-reset!(sd)                                         # start a new stream
+sd = Dedisperser(plan)                                     # a stream, block by block
+out = process!(sd, block)                                  # every output sample now ready
+reset!(sd)                                                 # start a new stream
 ```
 
 `dedisperse` and `dedisperse!` do the same as `fftdd` and `fftdd!`, for the plan of any of these packages. Delays use the dispersion constant `KDM = 4.1488064239 × 10³` MHz² pc⁻¹ cm³ s. A stream gives the same output as a single call, to the accuracy of the overlap-save segmentation that long inputs go through anyway: every output depends a little, through the tails of the band-limited interpolation, on samples beyond the `guard` window.
@@ -133,8 +132,6 @@ julia --project=scripts/plot scripts/plot/plot_example.jl
 [directdedispersion]: https://github.com/astrogewgaw/DirectDedispersion.jl
 [bassa]: https://doi.org/10.1051/0004-6361/202142099
 [barnett]: https://doi.org/10.1137/18M120885X
-[tests]: https://github.com/astrogewgaw/FourierDedispersion.jl/actions/workflows/tests.yml
 [gitmoji_badge]: https://img.shields.io/badge/gitmoji-%20😜%20😍-FFDD67.svg?style=for-the-badge
 [stars]: https://img.shields.io/github/stars/astrogewgaw/FourierDedispersion.jl?style=for-the-badge
 [license]: https://img.shields.io/github/license/astrogewgaw/FourierDedispersion.jl?style=for-the-badge
-[tests_badge]: https://img.shields.io/github/actions/workflow/status/astrogewgaw/FourierDedispersion.jl/tests.yml?branch=main&label=tests&style=for-the-badge

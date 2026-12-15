@@ -12,3 +12,9 @@ const FD = FourierDedispersion
     include("test_ddmtfft.jl")
     include("test_lorimer.jl")
 end
+
+using Aqua
+
+@testset "Aqua" begin
+    Aqua.test_all(FourierDedispersion)
+end
