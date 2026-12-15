@@ -1,16 +1,23 @@
 module FourierDedispersion
 
-using LinearAlgebra: Adjoint, Transpose
+using DedispersionBase: @dedispersion_api, @planforms, AbstractDedispersionPlan, Dedisperser, KDM, chanfreq,
+    checkband, dedisperse, dedisperse!, process!, reset!, tforeach, timefirst
+import DedispersionBase: checkinput, dedisperse_kernel!, dedisperse_stream!, outeltype, outreffreq,
+    outstartoffset, streamhistory
+using TimeDomainData: DynamicSpectrum, bandwidth, fhigh, sampletime
+import TimeDomainData: dms, nchans, ndms, nsamples
 
-export DDMTFFTPlan, DelayModel, KDM, NUFFTScratch, NUFFTType1, dms, fftdd, fftdd!,
-       max_delay, method_used, ndms, nsamples, nufft1!, suggested_nt
+export DDMTFFTPlan, Dedisperser, dedisperse, dedisperse!, dms, fftdd, fftdd!, max_delay, method_used, ndms,
+    nsamples, process!, reset!, suggested_nt
 
 include("utils.jl")
 include("delays.jl")
 include("nufft.jl")
-include("threads.jl")
 include("brute.jl")
 include("ddmtfft.jl")
-include("transpose.jl")
+include("timedomain.jl")
+
+@planforms DDMTFFTPlan
+@dedispersion_api fftdd fftdd! DDMTFFTPlan
 
 end

@@ -31,7 +31,7 @@ relerr(a, b) = maximum(abs.(a .- b)) / maximum(abs, b)
     rng = Xoshiro(7)
 
     @testset "method resolution and properties" begin
-        lin = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, 30.0, 0.5)
+        lin = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:0.5:30.0)
         @test lin.method === :nufft
         @test method_used(lin) == "nufft"
         @test lin.model.guard == 64
@@ -48,12 +48,12 @@ relerr(a, b) = maximum(abs.(a .- b)) / maximum(abs, b)
         @test DDMTFFTPlan(FH, BW, NCHANS, TSAMP, short).method === :brute
         @test DDMTFFTPlan(FH, BW, NCHANS, TSAMP, short; method = :nufft).method === :nufft
         @test_throws ArgumentError DDMTFFTPlan(FH, BW, NCHANS, TSAMP, [0.0, 1.0, 3.0]; method = :nufft)
-        @test_throws ArgumentError DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, 10.0, 1.0; method = :x)
+        @test_throws ArgumentError DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:1.0:10.0; method = :x)
     end
 
     @testset "against a Float64 reference ($method)" for method in (:brute, :nufft)
         x = randn(rng, Float32, 1500, NCHANS)
-        p = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, 40.0, 0.5; guard = 16, method)
+        p = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:0.5:40.0; guard = 16, method)
         y = fftdd(transpose(x), p)
         @test size(y) == (1500 - max_delay(p), 81)
         @test eltype(y) == Float32
@@ -61,14 +61,14 @@ relerr(a, b) = maximum(abs.(a .- b)) / maximum(abs, b)
 
         # f_ref below the band: negative delays, an offset instead of look-ahead.
         @test p.model.offset == 0
-        q = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, 20.0, 0.25; f_ref = FH - BW, guard = 8, method)
+        q = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:0.25:20.0; f_ref = FH - BW, guard = 8, method)
         @test q.model.offset > 0
         @test relerr(fftdd(transpose(x), q), reference_fdd(q, x)) < 1e-5
     end
 
     @testset "layouts and plan-free form" begin
         x = randn(rng, Float32, 1500, NCHANS)
-        p = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, 40.0, 0.5; guard = 16)
+        p = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:0.5:40.0; guard = 16)
         y = fftdd(transpose(x), p)
         @test fftdd(permutedims(x), p) == y
         @test fftdd(x', p) == y
@@ -76,14 +76,18 @@ relerr(a, b) = maximum(abs.(a .- b)) / maximum(abs, b)
         @test fftdd!(similar(y), transpose(x), p) == y
         @test fftdd(permutedims(x), FH, BW, TSAMP, FD.linear_dm_grid(0.0, 40.0, 0.5); guard = 16) == y
         @test ndms(p) == 81 && dms(p) == p.model.dm
+        @test fftdd(transpose(x), FH, BW, TSAMP, 0.0, 40.0, 81; guard = 16) == y
+        @test DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, 40.0, 81; guard = 16).model.dm == p.model.dm
+        @test fftdd!(similar(y), transpose(x), FH, BW, TSAMP, 0.0, 40.0, 81; guard = 16) == y
+        @test dedisperse(transpose(x), p) == y
         @test_throws DimensionMismatch fftdd(randn(Float32, NCHANS + 1, 1500), p)
     end
 
     @testset "NUFFT matches brute force" begin
         kw = (guard = 16,)
         x = randn(rng, Float32, 1500, NCHANS)
-        a = fftdd(transpose(x), DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, 40.0, 0.5; method = :brute, kw...))
-        b = fftdd(transpose(x), DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, 40.0, 0.5; method = :nufft, kw...))
+        a = fftdd(transpose(x), DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:0.5:40.0; method = :brute, kw...))
+        b = fftdd(transpose(x), DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:0.5:40.0; method = :nufft, kw...))
         @test maximum(abs.(b .- a)) ≤ 1e-5 * maximum(abs, a)
 
         # Piecewise-uniform grid: two NUFFT runs, the rest by brute force.
@@ -98,8 +102,8 @@ relerr(a, b) = maximum(abs.(a .- b)) / maximum(abs, b)
 
         # Many channels and a long grid, past one brute tile and DM block.
         x2 = randn(rng, Float32, 3000, 96)
-        p1 = DDMTFFTPlan(FH, BW, 96, TSAMP, 0.0, 100.0, 1.0; method = :brute, guard = 16)
-        p2 = DDMTFFTPlan(FH, BW, 96, TSAMP, 0.0, 100.0, 1.0; method = :nufft, guard = 16)
+        p1 = DDMTFFTPlan(FH, BW, 96, TSAMP, 0.0:1.0:100.0; method = :brute, guard = 16)
+        p2 = DDMTFFTPlan(FH, BW, 96, TSAMP, 0.0:1.0:100.0; method = :nufft, guard = 16)
         a = fftdd(transpose(x2), p1)
         @test relerr(a, reference_fdd(p1, x2)) < 2e-6
         @test maximum(abs.(fftdd(transpose(x2), p2) .- a)) ≤ 1e-5 * maximum(abs, a)
@@ -110,8 +114,8 @@ relerr(a, b) = maximum(abs.(a .- b)) / maximum(abs, b)
         x = randn(rng, Float32, 1200, NCHANS)
         xz = copy(x); xz[:, .!mask] .= 0
         for method in (:brute, :nufft)
-            pm = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, 40.0, 0.5; kill_mask = mask, method, guard = 16)
-            pz = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, 40.0, 0.5; method, guard = 16)
+            pm = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:0.5:40.0; kill_mask = mask, method, guard = 16)
+            pz = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:0.5:40.0; method, guard = 16)
             @test fftdd(transpose(x), pm) ≈ fftdd(transpose(xz), pz) rtol = 1e-5
         end
     end
@@ -119,8 +123,8 @@ relerr(a, b) = maximum(abs.(a .- b)) / maximum(abs, b)
     @testset "overlap-save segments" begin
         guard = 64
         x = randn(rng, Float32, 20_000, NCHANS)
-        one = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, 40.0, 0.5; guard)
-        segd = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, 40.0, 0.5; guard, max_segment = 1024)
+        one = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:0.5:40.0; guard)
+        segd = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:0.5:40.0; guard, max_segment = 1024)
         n_out = nsamples(one, size(x, 1))
         @test FD.plan_segments(n_out, FD.context(segd.model), segd.max_segment).nseg > 1
         a = fftdd(transpose(x), one)
@@ -134,15 +138,15 @@ relerr(a, b) = maximum(abs.(a .- b)) / maximum(abs, b)
     @testset "tasks give identical results" begin
         x = randn(rng, Float32, 4000, 48)
         for method in (:brute, :nufft)
-            p1 = DDMTFFTPlan(FH, BW, 48, TSAMP, 0.0, 80.0, 0.5; method, ntasks = 1)
-            p4 = DDMTFFTPlan(FH, BW, 48, TSAMP, 0.0, 80.0, 0.5; method, ntasks = 4)
+            p1 = DDMTFFTPlan(FH, BW, 48, TSAMP, 0.0:0.5:80.0; method, ntasks = 1)
+            p4 = DDMTFFTPlan(FH, BW, 48, TSAMP, 0.0:0.5:80.0; method, ntasks = 4)
             @test fftdd(transpose(x), p1) == fftdd(transpose(x), p4)
         end
     end
 
     @testset "dispersed pulse" begin
         nch, tsamp, nsamps, σ, dm_true = 64, 1e-3, 2048, 1.5, 20.0
-        m = DelayModel(FH, BW, nch, tsamp, [dm_true])
+        m = FD.DelayModel(FH, BW, nch, tsamp, [dm_true])
         # Gaussian pulse arriving at f_ref at (fractional) sample T: in channel c
         # it peaks at T + τ_c, sampled exactly.
         function pulse(T)
@@ -152,7 +156,7 @@ relerr(a, b) = maximum(abs.(a .- b)) / maximum(abs, b)
             end
             return wf
         end
-        p = DDMTFFTPlan(FH, BW, nch, tsamp, 0.0, 40.0, 0.25)
+        p = DDMTFFTPlan(FH, BW, nch, tsamp, 0.0:0.25:40.0)
         M = p.model.offset
         d_true = findfirst(==(dm_true), p.model.dm)
 
@@ -182,5 +186,23 @@ relerr(a, b) = maximum(abs.(a .- b)) / maximum(abs, b)
         t0 = floor(Int, T) - M                    # 0-based output sample
         @test y[t0 + 1, d_true] ≈ nch * exp(-(T - floor(T))^2 / (2σ^2)) rtol = 1e-4
         @test y[t0 + 2, d_true] ≈ nch * exp(-(ceil(T) - T)^2 / (2σ^2)) rtol = 1e-4
+    end
+
+    # Every output depends a little on samples beyond `guard` (the tails of the
+    # band-limited interpolation), so the result depends on how the data are
+    # cut, into overlap-save segments or stream blocks, to about that level.
+    @testset "streaming: $method, blocks of $nb" for method ∈ (:brute, :nufft), nb ∈ (1, 97, 1000)
+        x = randn(rng, Float32, 4000, NCHANS)
+        p = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:0.5:40.0; method)
+        ref = fftdd(transpose(x), p)
+        sd = Dedisperser(p)
+        @test process!(sd, transpose(x)) == ref
+        segerr = relerr(fftdd(transpose(x), DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:0.5:40.0;
+                                                         method, max_segment = 1024)), ref)
+        reset!(sd)
+        outs = [process!(sd, transpose(x[t:min(t + nb - 1, end), :])) for t ∈ 1:nb:size(x, 1)]
+        out = reduce(vcat, outs)
+        @test size(out) == size(ref)
+        @test relerr(out, ref) < 2segerr
     end
 end

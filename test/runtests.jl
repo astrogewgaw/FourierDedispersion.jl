@@ -1,6 +1,7 @@
 using FourierDedispersion
 using Random
 using Test
+using TimeDomainData
 
 const FD = FourierDedispersion
 

@@ -7,7 +7,6 @@
 ![GitHub Stars][stars]
 [![Gitmoji Badge][gitmoji_badge]][gitmoji]
 [![Tests][tests_badge]][tests]
-[![Compare with dmt][dmt_badge]][dmt_ci]
 
 <br/>
 </div>
@@ -41,14 +40,14 @@ using FourierDedispersion
 
 DMT = fftdd(I, fₕ, Δf, δt, dms)                  # one column per DM
 
-plan = DDMTFFTPlan(fₕ, Δf, nf, δt, dmₗ, dmₕ, δdm)  # linear DM grid
+plan = DDMTFFTPlan(fₕ, Δf, nf, δt, dmₗ, dmₕ, ndms) # ndms DMs, evenly spaced
 DMT = fftdd(I, plan)                             # nsamples(plan, nt) × ndms(plan)
 fftdd!(DMT, I, plan)                             # in place
 ```
 
-A plan holds the delays, the FFT plans and the buffers, so build it once to dedisperse data repeatedly with the same parameters. An explicit list of trial DMs also works, `DDMTFFTPlan(fₕ, Δf, nf, δt, dms)`. These conventions are shared with [**`DirectDedispersion.jl`**][directdedispersion] and its sibling packages.
+A plan holds the delays, the FFT plans and the buffers, so build it once to dedisperse data repeatedly with the same parameters. An explicit list of trial DMs also works, `DDMTFFTPlan(fₕ, Δf, nf, δt, dms)`, and evenly spaced DMs in any form (e.g. `0:0.25:100`) are summed by the NUFFT. These conventions are shared with [**`DirectDedispersion.jl`**][directdedispersion] and its sibling packages.
 
-Channel $c$ is centred at $f_h - (c - 1)\,\Delta f / n_f$, and the delays are measured from the reference frequency `f_ref`, which defaults to `fₕ`, so output sample $t$ is the arrival time at the top of the band. The dispersion constant is `1 / 2.41e-4` MHz² pc⁻¹ cm³ s, as in TEMPO2 and `dmt`. The output is an `nsamples(plan, nt) × ndms(plan)` matrix, so each DM's time series is a contiguous column; `dms(plan)` gives the DMs. It has `nt - max_delay(plan)` samples: the dispersion sweep, plus `guard` samples of look-ahead for the interpolation. The data is taken as zero before its first sample.
+Channel $c$ is centred at $f_h - (c - 1)\,\Delta f / n_f$, and the delays are measured from the reference frequency `f_ref`, which defaults to `fₕ`, so output sample $t$ is the arrival time at the top of the band. The dispersion constant is `KDM = 4.1488064239 × 10³` MHz² pc⁻¹ cm³ s, shared by every `*Dedispersion.jl` package (TEMPO2 and `dmt` use `1 / 2.41e-4`, about 4 × 10⁻⁶ larger). The output is an `nsamples(plan, nt) × ndms(plan)` matrix, so each DM's time series is a contiguous column; `dms(plan)` gives the DMs. It has `nt - max_delay(plan)` samples: the dispersion sweep, plus `guard` samples of look-ahead for the interpolation. The data is taken as zero before its first sample.
 
 Each channel's samples are read as a contiguous series, so `I` is copied to a time-first layout first. If your data is already stored time-first, as an `nt × nf` matrix `It`, pass it as a lazy transpose and no copy is made:
 
@@ -74,6 +73,30 @@ The forward transforms, the channel sums and the inverse transforms are all SIMD
 ```bash
 julia --project -t auto bench/bench.jl
 ```
+
+## The shared API
+
+`FourierDedispersion` is built on [**`DedispersionBase.jl`**](../DedispersionBase), and has the same API as its sibling packages: only the names, `fftdd` and `DDMTFFTPlan`, and the keywords of the plan change. Every form takes either a plain `nf × nt` matrix `I`, with the centre of its highest channel `fₕ` and its total bandwidth `Δf` (both in MHz) and its sampling time `δt` (in seconds), or a TimeDomainData `DynamicSpectrum` `spec`, which carries them, in either channel order. The latter returns `DMTransform`s, with their start time, sampling time and reference frequency set.
+
+```julia
+plan = DDMTFFTPlan(fₕ, Δf, nf, δt, dms; kw...)             # any vector of DMs (pc cm⁻³)
+plan = DDMTFFTPlan(fₕ, Δf, nf, δt, dmₗ, dmₕ, ndms; kw...)   # ndms DMs evenly spaced from dmₗ to dmₕ
+plan = DDMTFFTPlan(spec, dms; kw...)                        # the band and sampling of a DynamicSpectrum
+
+out = fftdd(I, plan)                                 # I: nf × nt, highest frequency first
+out = fftdd(I, fₕ, Δf, δt, dms; kw...)                   # building the plan on the way
+out = fftdd(I, fₕ, Δf, δt, dmₗ, dmₕ, ndms; kw...)
+dmt = fftdd(spec, plan)                              # a DMTransform
+dmt = fftdd(spec, dms; kw...)
+dmt = fftdd(spec, dmₗ, dmₕ, ndms; kw...)
+fftdd!(out, …)                                       # in place, for every form above
+
+sd = Dedisperser(plan)                             # a stream, block by block
+out = process!(sd, block)                          # every output sample now ready
+reset!(sd)                                         # start a new stream
+```
+
+`dedisperse` and `dedisperse!` do the same as `fftdd` and `fftdd!`, for the plan of any of these packages. Delays use the dispersion constant `KDM = 4.1488064239 × 10³` MHz² pc⁻¹ cm³ s. A stream gives the same output as a single call, to the accuracy of the overlap-save segmentation that long inputs go through anyway: every output depends a little, through the tails of the band-limited interpolation, on samples beyond the `guard` window.
 
 ## Example
 
@@ -103,27 +126,15 @@ julia --project=scripts/plot -e 'using Pkg; Pkg.instantiate()'
 julia --project=scripts/plot scripts/plot/plot_example.jl
 ```
 
-## Comparison with `dmt`
-
-Every change is checked against the `DDMTFFT` engine in [**`dmt`**][dmt]. Both run on the same data, and their outputs agree to within $3 \times 10^{-6}$ of the peak. The cases cover linear and piecewise-uniform DM grids, brute force and the NUFFT, both reference frequencies and a kill mask. `dmt` takes the band as its edges, with the lowest channel first, so the script converts between the two conventions. The check runs on CI. To run it locally, use the script in `scripts/`. There, [**`CondaPkg.jl`**][condapkg] builds `dmt` from source at a pinned commit, so the first run takes a few minutes:
-
-```bash
-julia --project=scripts -e 'using Pkg; Pkg.instantiate()'
-julia --project=scripts scripts/compare_dmt.jl
-```
-
 </div>
 
 [gitmoji]: https://gitmoji.dev
 [dmt]: https://github.com/pravirkr/dmt
-[condapkg]: https://github.com/JuliaPy/CondaPkg.jl
 [directdedispersion]: https://github.com/astrogewgaw/DirectDedispersion.jl
 [bassa]: https://doi.org/10.1051/0004-6361/202142099
 [barnett]: https://doi.org/10.1137/18M120885X
 [tests]: https://github.com/astrogewgaw/FourierDedispersion.jl/actions/workflows/tests.yml
-[dmt_ci]: https://github.com/astrogewgaw/FourierDedispersion.jl/actions/workflows/compare-dmt.yml
 [gitmoji_badge]: https://img.shields.io/badge/gitmoji-%20😜%20😍-FFDD67.svg?style=for-the-badge
 [stars]: https://img.shields.io/github/stars/astrogewgaw/FourierDedispersion.jl?style=for-the-badge
 [license]: https://img.shields.io/github/license/astrogewgaw/FourierDedispersion.jl?style=for-the-badge
 [tests_badge]: https://img.shields.io/github/actions/workflow/status/astrogewgaw/FourierDedispersion.jl/tests.yml?branch=main&label=tests&style=for-the-badge
-[dmt_badge]: https://img.shields.io/github/actions/workflow/status/astrogewgaw/FourierDedispersion.jl/compare-dmt.yml?branch=main&label=dmt%20check&style=for-the-badge

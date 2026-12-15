@@ -41,7 +41,7 @@ function channel_sum_brute!(out_spec::AbstractMatrix{ComplexF32},
     nblk = cld(length(dms), BRUTE_DMBLOCK)
     inv_n = 1 / nfft
     # Items tile-major: tasks running at the same time share a tile's spectra.
-    _tforeach(ntiles * nblk, ntasks) do it, tid
+    tforeach(ntiles * nblk; ntasks=ntasks) do it, tid
         t, b = divrem(it - 1, nblk)
         _brute_item!(out_spec, spec_re, spec_im, model, dms, nbins, inv_n,
                      t * BRUTE_TILE, b * BRUTE_DMBLOCK, scratch[tid])

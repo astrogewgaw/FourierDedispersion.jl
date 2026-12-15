@@ -22,12 +22,11 @@ function main(log2s)
         x = transpose(randn(Xoshiro(0), Float32, nsamps, NCHANS))  # nf × nt, no copy
         for ndm in (64, 256, 1024)
             dm_max = (ndm - 1) * DM_STEP
-            pn = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, dm_max, DM_STEP; method = :nufft)
+            pn = DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:DM_STEP:dm_max; method = :nufft)
             nsamples(pn, nsamps) > 0 || continue
             tn = best_time(pn, x)
             # Brute force grows as ndm; skip the slowest cases.
-            tb = ndm ≤ 256 ? best_time(DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0, dm_max, DM_STEP;
-                                                   method = :brute), x) : NaN
+            tb = ndm ≤ 256 ? best_time(DDMTFFTPlan(FH, BW, NCHANS, TSAMP, 0.0:DM_STEP:dm_max; method = :brute), x) : NaN
             rate = nsamples(pn, nsamps) * ndm / tn / 1e6
             @printf("%8d %6d %8d %10.3f %10.3f %8.1f %12.1f\n", nsamps, ndm, max_delay(pn), tb, tn, tb / tn, rate)
         end

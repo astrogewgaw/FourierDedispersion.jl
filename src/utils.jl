@@ -1,12 +1,4 @@
 """
-    KDM
-
-Dispersion constant in s MHz² cm³ / pc: `1 / 2.41e-4` (the TEMPO2 /
-Manchester & Taylor 1972 convention, the same as dmt's `kDispConst`).
-"""
-const KDM = 1 / 2.41e-4
-
-"""
     dispersion_delay(dm, f_lo, f_hi)
 
 Dispersion delay in seconds of `f_lo` behind `f_hi` (both in MHz) at

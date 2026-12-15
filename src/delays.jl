@@ -59,13 +59,9 @@ end
 function DelayModel(fₕ::Real, Δf::Real, nf::Integer, δt::Real,
                     dms::AbstractVector{<:Real};
                     f_ref::Real = fₕ, kill_mask = nothing, guard::Integer = 64)
-    nf ≥ 1 || throw(ArgumentError("need at least one channel, got nf = $nf"))
-    Δf > 0 || throw(ArgumentError("bandwidth must be positive, got Δf = $Δf"))
-    δt > 0 || throw(ArgumentError("sampling time must be positive, got δt = $δt"))
+    checkband(fₕ, Δf, nf, δt; strict=true)
     f_ref > 0 || throw(ArgumentError("f_ref must be > 0"))
     guard ≥ 0 || throw(ArgumentError("guard must be ≥ 0"))
-    fₗ = fₕ - (nf - 1) * Δf / nf
-    fₗ > 0 || throw(ArgumentError("lowest channel frequency must be positive, got $fₗ MHz"))
     dm = Float64.(collect(dms))
     all(v -> isfinite(v) && v ≥ 0, dm) ||
         throw(ArgumentError("DM trials must be finite and ≥ 0"))
@@ -73,7 +69,7 @@ function DelayModel(fₕ::Real, Δf::Real, nf::Integer, δt::Real,
     fh, bw, fref = Float64(fₕ), Float64(Δf), Float64(f_ref)
     k = KDM / Float64(δt)
     inv_ref = 1 / (fref * fref)
-    rate = [k * (1 / (f * f) - inv_ref) for f in (fh - (c - 1) * bw / nf for c in 1:nf)]
+    rate = [k * (1 / (f * f) - inv_ref) for f in (chanfreq(fh, bw, nf, c) for c in 1:nf)]
 
     active = if kill_mask === nothing
         collect(1:nf)

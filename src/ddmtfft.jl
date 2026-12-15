@@ -33,12 +33,15 @@ end
 
 """
     DDMTFFTPlan(fₕ, Δf, nf, δt, dms; kw...)
-    DDMTFFTPlan(fₕ, Δf, nf, δt, dmₗ, dmₕ, δdm; kw...)
+    DDMTFFTPlan(fₕ, Δf, nf, δt, dmₗ, dmₕ, ndms; kw...)
+    DDMTFFTPlan(spec::DynamicSpectrum, dms; kw...)
+    DDMTFFTPlan(spec::DynamicSpectrum, dmₗ, dmₕ, ndms; kw...)
     DDMTFFTPlan(model::DelayModel; kw...)
 
 A plan for direct dedispersion in the Fourier domain (FDD), with exact
 fractional delays, of `nf` channels sampled every `δt` seconds, at each DM in
-`dms` (pc cm⁻³), or on the linear grid `dmₗ:δdm:dmₕ`. Channel `c` is centred
+`dms` (pc cm⁻³), or at `ndms` DMs evenly spaced from `dmₗ` to `dmₕ`. Evenly
+spaced DMs (in any form, e.g. `0:0.25:100`) are summed by the NUFFT. Channel `c` is centred
 at `fₕ - (c - 1) * Δf / nf` MHz, so `fₕ` is the centre of the highest channel
 and `Δf` is the total bandwidth. Each channel `c` is shifted by `offset + τ[d, c]` as a
 phase ramp,
@@ -46,7 +49,15 @@ phase ramp,
     Ỹ_d[k] = Σ_c X̃_c[k] exp(+2πi k τ[d, c] / N),
 
 which is band-limited interpolation rather than rounding each delay to a whole
-sample. Conventions follow [`DelayModel`](@ref).
+sample. Conventions follow [`DelayModel`](@ref). Output sample `t` (0-based) of
+trial `d` is
+
+    out[t, d] = Σ_c x_c(t + offset + τ[d, c]),
+
+the stream taken as zero before its first sample, with the last `max_delay`
+samples as look-ahead: an `nsamples(plan, nt) × ndms(plan)` `Float32` matrix.
+With a `DynamicSpectrum`, its times are arrival times at `f_ref`, starting
+`offset` samples after the input.
 
 How the channels are summed in each bin, set by `method`:
 - `:brute` rotates every channel for every trial (O(ndm · nchans) per bin).
@@ -69,7 +80,7 @@ Keywords:
 
 Use [`fftdd`](@ref) or [`fftdd!`](@ref) to run it.
 """
-struct DDMTFFTPlan{P,G<:Geometry}
+struct DDMTFFTPlan{P,G<:Geometry} <: AbstractDedispersionPlan
     model::DelayModel
     method::Symbol             # :brute or :nufft (resolved)
     tolerance::Float64
@@ -117,10 +128,6 @@ DDMTFFTPlan(fₕ::Real, Δf::Real, nf::Integer, δt::Real,
             guard::Integer = 64, kw...) =
     DDMTFFTPlan(DelayModel(fₕ, Δf, nf, δt, dms; f_ref, kill_mask, guard); kw...)
 
-DDMTFFTPlan(fₕ::Real, Δf::Real, nf::Integer, δt::Real,
-            dmₗ::Real, dmₕ::Real, δdm::Real; kw...) =
-    DDMTFFTPlan(fₕ, Δf, nf, δt, linear_dm_grid(dmₗ, dmₕ, δdm); kw...)
-
 function Base.show(io::IO, p::DDMTFFTPlan)
     m = p.model
     print(io, "DDMTFFTPlan($(m.nf) channels, $(ndms(m)) DMs, method=$(method_used(p)), ",
@@ -160,6 +167,9 @@ function method_used(p::DDMTFFTPlan)
     isempty(p.runs) && return "brute"
     return (length(p.runs) == 1 && isempty(p.brute_dms)) ? "nufft" : "piecewise_nufft"
 end
+
+"""Number of channels of `plan`."""
+nchans(p::DDMTFFTPlan) = p.model.nf
 
 """Number of DM trials in `plan`."""
 ndms(p::DDMTFFTPlan) = ndms(p.model)
@@ -236,33 +246,34 @@ end
 
 # ---- public API ----
 
-"""
-    fftdd!(out, I, plan) -> out
+outeltype(::DDMTFFTPlan, ::Type) = Float32
+outstartoffset(p::DDMTFFTPlan) = p.model.offset
+outreffreq(p::DDMTFFTPlan, spec) = p.model.f_ref
 
-Dedisperses the `nf × nt` dynamic spectrum `I` (highest channel first) into
-`out`, an `nsamples(plan, nt) × ndms(plan)` `Float32` matrix, with each column
-the time series at one DM. Output sample `t` of trial `d` is
+# Too few samples give an empty output, not an error.
+checkinput(p::DDMTFFTPlan, nt, nf) =
+    nf == nchans(p) || throw(DimensionMismatch("I has $nf channels, the plan $(nchans(p))"))
 
-    out[t, d] = Σ_c x_c(t + offset + τ[d, c])   (0-based t),
+dedisperse_kernel!(out::AbstractMatrix{Float32}, x::AbstractMatrix{<:Real}, p::DDMTFFTPlan) =
+    _fftdd!(out, x, p, p.model.guard)
 
-where the sample `x_c(s)` at fractional time `s` is a band-limited
-interpolation of channel `c`. The stream is taken as zero before its first
-sample, and the last `max_delay` samples supply the look-ahead.
+# A stream keeps the `guard` samples before its next output, and its first block
+# starts with `guard` zeros, so the buffer already holds the look-behind that
+# `dedisperse_kernel!` pads with zeros.
+streamhistory(p::DDMTFFTPlan) = p.model.guard
 
-Each channel is read as a contiguous series, so `I` is used as is when it is a
-lazy transpose of time-first `nt × nf` data (`transpose(It)`, `It'` or a
-`PermutedDimsArray`), and copied to that layout otherwise.
-"""
-fftdd!(out::AbstractMatrix{Float32}, I::AbstractMatrix{<:Real}, p::DDMTFFTPlan) =
-    _fftdd!(out, timefirst(I), p)
+function dedisperse_stream!(out::AbstractMatrix{Float32}, X::AbstractMatrix{<:Real}, p::DDMTFFTPlan)
+    n, nf = size(X)
+    checkinput(p, n, nf)
+    sz = (nsamples(p, n - p.model.guard), ndms(p))
+    size(out) == sz || throw(DimensionMismatch("output has size $(size(out)), expected $sz"))
+    _fftdd!(out, X, p, 0)
+end
 
-function _fftdd!(out::AbstractMatrix{Float32}, x::AbstractMatrix{<:Real}, p::DDMTFFTPlan)
+# Dedisperses `x`, taken to follow `lead` zero samples, into `out`.
+function _fftdd!(out::AbstractMatrix{Float32}, x::AbstractMatrix{<:Real}, p::DDMTFFTPlan, lead::Int)
     m = p.model
-    nsamps, nch = size(x)
-    nch == m.nf || throw(DimensionMismatch("I has $nch channels, the plan $(m.nf)"))
-    n_out = nsamples(p, nsamps)
-    size(out) == (n_out, ndms(m)) ||
-        throw(DimensionMismatch("out must be $(n_out) × $(ndms(m)), got $(size(out))"))
+    n_out = size(out, 1)
     (n_out == 0 || ndms(m) == 0) && return out
     ctx = context(m)
     seg = plan_segments(n_out, ctx, p.max_segment)
@@ -270,7 +281,7 @@ function _fftdd!(out::AbstractMatrix{Float32}, x::AbstractMatrix{<:Real}, p::DDM
     for s in 0:(seg.nseg - 1)
         p0 = s * seg.hop                 # combined position of the row's first sample
         cnt = min(seg.hop, n_out - p0)
-        _forward!(g, p, x, p0)
+        _forward!(g, p, x, p0, lead)
         if !isempty(p.runs)
             channel_sum_nufft!(g.out_spec, g.spec_re, g.spec_im, p, g.nbins, g.nfft)
         end
@@ -281,40 +292,23 @@ function _fftdd!(out::AbstractMatrix{Float32}, x::AbstractMatrix{<:Real}, p::DDM
     return out
 end
 
-"""
-    fftdd(I, plan) -> Matrix{Float32}
-    fftdd(I, fₕ, Δf, δt, dms; kw...)
-
-Allocating forms of [`fftdd!`](@ref). The second builds a
-[`DDMTFFTPlan`](@ref) with `nf = size(I, 1)`.
-"""
-function fftdd(I::AbstractMatrix{<:Real}, p::DDMTFFTPlan)
-    out = Matrix{Float32}(undef, nsamples(p, size(I, 2)), ndms(p))
-    return fftdd!(out, I, p)
-end
-
-fftdd(I::AbstractMatrix{<:Real}, fₕ::Real, Δf::Real, δt::Real,
-      dms::AbstractVector{<:Real}; kw...) =
-    fftdd(I, DDMTFFTPlan(fₕ, Δf, size(I, 1), δt, dms; kw...))
-
 # ---- stages ----
 
 # Forward R2C of each active channel's row of combined positions
-# [p0, p0 + nfft). The combined series is `guard` zeros followed by x, then
-# zeros.
-function _forward!(g::Geometry, p::DDMTFFTPlan, x, p0::Int)
+# [p0, p0 + nfft). The combined series is `lead` zeros (`guard` of them, unless
+# `x` starts with its own look-behind) followed by x, then zeros.
+function _forward!(g::Geometry, p::DDMTFFTPlan, x, p0::Int, lead::Int)
     m = p.model
     nsamps = size(x, 1)
-    guard = m.guard
-    _tforeach(nactive(m), p.ntasks) do a, tid
+    tforeach(nactive(m); ntasks=p.ntasks) do a, tid
         row = g.rows[tid]
         crow = g.crows[tid]
         c = m.active[a]
         fill!(row, 0.0f0)
-        lo = max(p0, guard)                    # combined positions holding data
-        hi = min(p0 + g.nfft, guard + nsamps)
+        lo = max(p0, lead)                     # combined positions holding data
+        hi = min(p0 + g.nfft, lead + nsamps)
         @inbounds for q in lo:(hi - 1)
-            row[q - p0 + 1] = Float32(x[q - guard + 1, c])
+            row[q - p0 + 1] = Float32(x[q - lead + 1, c])
         end
         mul!(crow, g.r2c, row)
         re, im = g.spec_re, g.spec_im
@@ -331,7 +325,7 @@ end
 function _inverse!(out, g::Geometry, p::DDMTFFTPlan, p0::Int, cnt::Int)
     g0 = out_start(p.model)
     scale = Float32(1 / g.nfft)
-    _tforeach(ndms(p.model), p.ntasks) do d, tid
+    tforeach(ndms(p.model); ntasks=p.ntasks) do d, tid
         row = g.rows[tid]
         crow = g.crows[tid]
         @inbounds for k in 1:g.nbins
@@ -405,7 +399,7 @@ function channel_sum_nufft!(out_spec::AbstractMatrix{ComplexF32}, spec_re::Matri
     end
     ntasks = p.ntasks
     scratch = [_nufft_scratch(p) for _ in 1:min(ntasks, cld(nbins, NUFFT_BINS))]
-    _tforeach(cld(nbins, NUFFT_BINS), length(scratch)) do gi, tid
+    tforeach(cld(nbins, NUFFT_BINS); ntasks=length(scratch)) do gi, tid
         s = scratch[tid]
         k0 = (gi - 1) * NUFFT_BINS          # 0-based first bin of the group
         nk = min(NUFFT_BINS, nbins - k0)
