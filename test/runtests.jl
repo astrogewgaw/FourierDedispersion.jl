@@ -1,7 +1,7 @@
 using FourierDedispersion
 using Random
 using Test
-using TimeDomainData
+using TimeDomainRadioData
 
 const FD = FourierDedispersion
 

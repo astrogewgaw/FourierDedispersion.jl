@@ -7,11 +7,11 @@ authors = ["Ujjwal Panda <ujjwalpanda97@gmail.com> and contributors"]
 DedispersionBase = "147ac7aa-d35f-48be-b111-6f33f80b9107"
 FFTW = "7a1cc6ca-52ef-59f5-83cd-3a7055c09341"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
-TimeDomainData = "05de5e89-5509-4d12-b219-f9b67abd371d"
+TimeDomainRadioData = "05de5e89-5509-4d12-b219-f9b67abd371d"
 
 [sources]
 DedispersionBase = {path = "../DedispersionBase"}
-TimeDomainData = {path = "../TimeDomainData"}
+TimeDomainRadioData = {path = "../TimeDomainRadioData"}
 
 [compat]
 Aqua = "0.8"
@@ -20,7 +20,7 @@ FFTW = "1.8"
 LinearAlgebra = "1"
 Random = "1"
 Test = "1"
-TimeDomainData = "0.1"
+TimeDomainRadioData = "0.1"
 julia = "1.10"
 
 [extras]
