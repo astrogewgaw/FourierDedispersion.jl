@@ -18,10 +18,14 @@ struct BruteScratch
     pr::Matrix{Float32}       # BRUTE_LANES × BRUTE_CHANGROUP
     pi::Matrix{Float32}
 end
-BruteScratch() = BruteScratch(zeros(Float32, BRUTE_TILE, BRUTE_DMBLOCK),
-                              zeros(Float32, BRUTE_TILE, BRUTE_DMBLOCK),
-                              zeros(Float32, BRUTE_LANES, BRUTE_CHANGROUP),
-                              zeros(Float32, BRUTE_LANES, BRUTE_CHANGROUP))
+function BruteScratch()
+    return BruteScratch(
+        zeros(Float32, BRUTE_TILE, BRUTE_DMBLOCK),
+        zeros(Float32, BRUTE_TILE, BRUTE_DMBLOCK),
+        zeros(Float32, BRUTE_LANES, BRUTE_CHANGROUP),
+        zeros(Float32, BRUTE_LANES, BRUTE_CHANGROUP),
+    )
+end
 
 """
     channel_sum_brute!(out_spec, spec_re, spec_im, model, dms, nbins, nfft, scratch, ntasks)
@@ -32,32 +36,60 @@ holds the spectrum of active channel `model.active[a]`. Both spectra need at
 least `cld(nbins, BRUTE_TILE) * BRUTE_TILE` rows, and the rows past `nbins`
 may hold anything finite.
 """
-function channel_sum_brute!(out_spec::AbstractMatrix{ComplexF32},
-                            spec_re::Matrix{Float32}, spec_im::Matrix{Float32},
-                            model::DelayModel, dms::Vector{Int}, nbins::Int, nfft::Int,
-                            scratch::Vector{BruteScratch}, ntasks::Int)
+function channel_sum_brute!(
+        out_spec::AbstractMatrix{ComplexF32},
+        spec_re::Matrix{Float32},
+        spec_im::Matrix{Float32},
+        model::DelayModel,
+        dms::Vector{Int},
+        nbins::Int,
+        nfft::Int,
+        scratch::Vector{BruteScratch},
+        ntasks::Int,
+    )
     isempty(dms) && return out_spec
     ntiles = cld(nbins, BRUTE_TILE)
     nblk = cld(length(dms), BRUTE_DMBLOCK)
     inv_n = 1 / nfft
     # Items tile-major: tasks running at the same time share a tile's spectra.
-    tforeach(ntiles * nblk; ntasks=ntasks) do it, tid
+    tforeach(ntiles * nblk; ntasks = ntasks) do it, tid
         t, b = divrem(it - 1, nblk)
-        _brute_item!(out_spec, spec_re, spec_im, model, dms, nbins, inv_n,
-                     t * BRUTE_TILE, b * BRUTE_DMBLOCK, scratch[tid])
+        return _brute_item!(
+            out_spec,
+            spec_re,
+            spec_im,
+            model,
+            dms,
+            nbins,
+            inv_n,
+            t * BRUTE_TILE,
+            b * BRUTE_DMBLOCK,
+            scratch[tid],
+        )
     end
     return out_spec
 end
 
-function _brute_item!(out_spec, sre, sim, model::DelayModel, dms, nbins, inv_n,
-                      k0::Int, i0::Int, s::BruteScratch)
+function _brute_item!(
+        out_spec,
+        sre,
+        sim,
+        model::DelayModel,
+        dms,
+        nbins,
+        inv_n,
+        k0::Int,
+        i0::Int,
+        s::BruteScratch,
+    )
     nk = min(BRUTE_TILE, nbins - k0)
     nd = min(BRUTE_DMBLOCK, length(dms) - i0)
     nact = length(model.active)
     acc_re, acc_im, pr, pi = s.acc_re, s.acc_im, s.pr, s.pi
     fill!(view(acc_re, :, 1:nd), 0.0f0)
     fill!(view(acc_im, :, 1:nd), 0.0f0)
-    rr = MVec4(); ri = MVec4()
+    rr = MVec4()
+    ri = MVec4()
     nchunks = cld(nk, BRUTE_LANES)
     @inbounds for a0 in 1:BRUTE_CHANGROUP:nact
         na = min(BRUTE_CHANGROUP, nact - a0 + 1)
@@ -82,8 +114,9 @@ function _brute_item!(out_spec, sre, sim, model::DelayModel, dms, nbins, inv_n,
                     ri[i] = 0.0f0
                 end
             end
-            _accumulate!(acc_re, acc_im, di, sre, sim, k0, c1, c2, c3, c4,
-                         pr, pi, rr, ri, nchunks)
+            _accumulate!(
+                acc_re, acc_im, di, sre, sim, k0, c1, c2, c3, c4, pr, pi, rr, ri, nchunks
+            )
         end
     end
     @inbounds for di in 1:nd
@@ -97,13 +130,32 @@ end
 
 # Small fixed-size mutable vector of 4 Float32s (the rotation steps of a group).
 mutable struct MVec4
-    x1::Float32; x2::Float32; x3::Float32; x4::Float32
+    x1::Float32
+    x2::Float32
+    x3::Float32
+    x4::Float32
     MVec4() = new(1, 1, 1, 1)
 end
 @inline Base.getindex(m::MVec4, i::Int) =
-    i == 1 ? m.x1 : i == 2 ? m.x2 : i == 3 ? m.x3 : m.x4
+if i == 1
+    m.x1
+elseif i == 2
+    m.x2
+elseif i == 3
+    m.x3
+else
+    m.x4
+end
 @inline function Base.setindex!(m::MVec4, v, i::Int)
-    if i == 1; m.x1 = v; elseif i == 2; m.x2 = v; elseif i == 3; m.x3 = v; else; m.x4 = v; end
+    if i == 1
+        m.x1 = v
+    elseif i == 2
+        m.x2 = v
+    elseif i == 3
+        m.x3 = v
+    else
+        m.x4 = v
+    end
     return m
 end
 
@@ -127,8 +179,9 @@ end
 end
 
 # acc[:, di] += Σ_i x_i ⋅ P_i over the tile, with each P_i rotated by R_i every LANES bins.
-@inline function _accumulate!(acc_re, acc_im, di, sre, sim, k0, c1, c2, c3, c4,
-                              pr, pi, rr, ri, nchunks)
+@inline function _accumulate!(
+        acc_re, acc_im, di, sre, sim, k0, c1, c2, c3, c4, pr, pi, rr, ri, nchunks
+    )
     r1, r2, r3, r4 = rr[1], rr[2], rr[3], rr[4]
     q1, q2, q3, q4 = ri[1], ri[2], ri[3], ri[4]
     @inbounds for ch in 0:(nchunks - 1)
@@ -143,25 +196,29 @@ end
             xr, xi = sre[k, c1], sim[k, c1]
             ar = muladd(xr, p, muladd(-xi, q, ar))
             ai = muladd(xr, q, muladd(xi, p, ai))
-            pr[v, 1] = muladd(p, r1, -q * q1); pi[v, 1] = muladd(p, q1, q * r1)
+            pr[v, 1] = muladd(p, r1, -q * q1)
+            pi[v, 1] = muladd(p, q1, q * r1)
             # channel 2
             p, q = pr[v, 2], pi[v, 2]
             xr, xi = sre[k, c2], sim[k, c2]
             ar = muladd(xr, p, muladd(-xi, q, ar))
             ai = muladd(xr, q, muladd(xi, p, ai))
-            pr[v, 2] = muladd(p, r2, -q * q2); pi[v, 2] = muladd(p, q2, q * r2)
+            pr[v, 2] = muladd(p, r2, -q * q2)
+            pi[v, 2] = muladd(p, q2, q * r2)
             # channel 3
             p, q = pr[v, 3], pi[v, 3]
             xr, xi = sre[k, c3], sim[k, c3]
             ar = muladd(xr, p, muladd(-xi, q, ar))
             ai = muladd(xr, q, muladd(xi, p, ai))
-            pr[v, 3] = muladd(p, r3, -q * q3); pi[v, 3] = muladd(p, q3, q * r3)
+            pr[v, 3] = muladd(p, r3, -q * q3)
+            pi[v, 3] = muladd(p, q3, q * r3)
             # channel 4
             p, q = pr[v, 4], pi[v, 4]
             xr, xi = sre[k, c4], sim[k, c4]
             ar = muladd(xr, p, muladd(-xi, q, ar))
             ai = muladd(xr, q, muladd(xi, p, ai))
-            pr[v, 4] = muladd(p, r4, -q * q4); pi[v, 4] = muladd(p, q4, q * r4)
+            pr[v, 4] = muladd(p, r4, -q * q4)
+            pi[v, 4] = muladd(p, q4, q * r4)
             acc_re[j, di] = ar
             acc_im[j, di] = ai
         end

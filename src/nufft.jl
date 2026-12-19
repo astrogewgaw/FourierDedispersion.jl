@@ -2,12 +2,9 @@
 # Barnett, Magland & af Klinteberg (2019), SIAM J. Sci. Comput. 41, C479.
 # Port of dmt's lib/cpu/nufft_cpu.cpp.
 
-using FFTW: FFTW
-using LinearAlgebra: mul!
-
 const NUFFT_PAD = 16          # grid padding (cells) on each side, ≥ widest kernel
 const NUFFT_MAX_WIDTH = 8
-const NUFFT_TOL_RANGE = (1e-7, 1e-2)
+const NUFFT_TOL_RANGE = (1.0e-7, 1.0e-2)
 
 """
     NUFFTType1(modes, tol)
@@ -54,12 +51,12 @@ nufft_width(tol::Real) = clamp(ceil(Int, -log10(tol)) + 1, 2, NUFFT_MAX_WIDTH)
 "Fine grid length used for `modes` output modes at tolerance `tol`."
 nufft_fine_grid(modes::Integer, tol::Real) = next_fft_size(max(2modes, 2nufft_width(tol)))
 
-function NUFFTType1(modes::Integer, tol::Real = 1e-6)
+function NUFFTType1(modes::Integer, tol::Real = 1.0e-6)
     modes ≥ 1 || throw(ArgumentError("NUFFT: modes must be ≥ 1"))
     (isfinite(tol) && NUFFT_TOL_RANGE[1] ≤ tol ≤ NUFFT_TOL_RANGE[2]) ||
         throw(ArgumentError("NUFFT: tolerance $tol outside [1e-7, 1e-2]"))
     w = nufft_width(tol)
-    β = 2.30 * w
+    β = 2.3 * w
     nf = nufft_fine_grid(modes, tol)
     half = modes ÷ 2
     hw = 0.5 * w
@@ -86,14 +83,18 @@ function NUFFTType1(modes::Integer, tol::Real = 1e-6)
     for k in 0:(w - 1)
         nodes = [cos(π * (j + 0.5) / np) for j in 0:(np - 1)]
         vals = [ψ((0.5 * (u + 1) - hw + k) / hw) for u in nodes]
-        cheb = [(n == 0 ? 1.0 : 2.0) / np *
-                sum(vals[j + 1] * cos(π * n * (j + 0.5) / np) for j in 0:(np - 1))
-                for n in 0:(np - 1)]
+        cheb = [
+            (n == 0 ? 1.0 : 2.0) / np *
+                sum(vals[j + 1] * cos(π * n * (j + 0.5) / np) for j in 0:(np - 1)) for
+                n in 0:(np - 1)
+        ]
         # Accumulate Σₙ cheb[n] Tₙ(u) in monomials, with the Chebyshev
         # recurrence Tₙ = 2u Tₙ₋₁ - Tₙ₋₂ on coefficient vectors.
         mono = zeros(Float64, np)
-        tm2 = zeros(Float64, np); tm2[1] = 1.0              # T₀
-        tm1 = zeros(Float64, np); np > 1 && (tm1[2] = 1.0)  # T₁
+        tm2 = zeros(Float64, np)
+        tm2[1] = 1.0              # T₀
+        tm1 = zeros(Float64, np)
+        np > 1 && (tm1[2] = 1.0)  # T₁
         tn = zeros(Float64, np)
         for n in 0:(np - 1)
             if n == 0
@@ -116,10 +117,13 @@ function NUFFTType1(modes::Integer, tol::Real = 1e-6)
     return NUFFTType1(Int(modes), Float64(tol), w, β, nf, half, deg, coef, inv_psi, fft)
 end
 
-_bfft_plan(n::Integer) = FFTW.plan_bfft(zeros(ComplexF32, n); flags = FFTW.ESTIMATE, num_threads = 1)
+function _bfft_plan(n::Integer)
+    return FFTW.plan_bfft(zeros(ComplexF32, n); flags = FFTW.ESTIMATE, num_threads = 1)
+end
 
-Base.show(io::IO, p::NUFFTType1) =
-    print(io, "NUFFTType1(modes=$(p.modes), tol=$(p.tol), w=$(p.w), nf=$(p.nf))")
+function Base.show(io::IO, p::NUFFTType1)
+    return print(io, "NUFFTType1(modes=$(p.modes), tol=$(p.tol), w=$(p.w), nf=$(p.nf))")
+end
 
 """
     NUFFTScratch(plan)
@@ -132,9 +136,13 @@ struct NUFFTScratch
     grid::Vector{ComplexF32}  # nf
     spec::Vector{ComplexF32}  # nf
 end
-NUFFTScratch(p::NUFFTType1) = NUFFTScratch(zeros(ComplexF32, p.nf + 2NUFFT_PAD),
-                                           zeros(ComplexF32, p.nf),
-                                           zeros(ComplexF32, p.nf))
+function NUFFTScratch(p::NUFFTType1)
+    return NUFFTScratch(
+        zeros(ComplexF32, p.nf + 2NUFFT_PAD),
+        zeros(ComplexF32, p.nf),
+        zeros(ComplexF32, p.nf),
+    )
+end
 
 """
     locate(x, nf, hw) -> (l0, u)
@@ -156,9 +164,14 @@ Type-1 NUFFT `f[d + 1] = Σ_j a[j] exp(+2πi d x[j])` for `d = 0:plan.modes-1`.
 Pass `centred = true` when every `a[j]` has already been multiplied by
 `exp(2πi plan.half x[j])`, which saves one sincos per point.
 """
-function nufft1!(f::AbstractVector{ComplexF32}, p::NUFFTType1,
-                 x::AbstractVector{<:Real}, a::AbstractVector{<:Complex},
-                 s::NUFFTScratch = NUFFTScratch(p); centred::Bool = false)
+function nufft1!(
+        f::AbstractVector{ComplexF32},
+        p::NUFFTType1,
+        x::AbstractVector{<:Real},
+        a::AbstractVector{<:Complex},
+        s::NUFFTScratch = NUFFTScratch(p);
+        centred::Bool = false,
+    )
     length(x) == length(a) || throw(DimensionMismatch("x and a differ in length"))
     length(f) == p.modes || throw(DimensionMismatch("f must have $(p.modes) entries"))
     n = length(x)
@@ -186,10 +199,15 @@ end
 The fast path of [`nufft1!`](@ref). It takes points already located (see
 [`locate`](@ref)) whose strengths `ar + i ai` are already centred.
 """
-function nufft1_points!(f::AbstractVector{ComplexF32}, p::NUFFTType1,
-                        l0::AbstractVector{Int32}, u::AbstractVector{Float32},
-                        ar::AbstractVector{Float32}, ai::AbstractVector{Float32},
-                        s::NUFFTScratch)
+function nufft1_points!(
+        f::AbstractVector{ComplexF32},
+        p::NUFFTType1,
+        l0::AbstractVector{Int32},
+        u::AbstractVector{Float32},
+        ar::AbstractVector{Float32},
+        ai::AbstractVector{Float32},
+        s::NUFFTScratch,
+    )
     fill!(s.ext, zero(ComplexF32))
     _spread_dispatch!(s.ext, p, l0, u, ar, ai)
     _finish!(f, p, s)
@@ -199,7 +217,7 @@ end
 function _spread_dispatch!(ext, p::NUFFTType1, l0, u, ar, ai)
     w = p.w
     # Constant loop bounds let the compiler unroll the Horner and the spread.
-    if w == 2
+    return if w == 2
         _spread!(ext, p.coef, l0, u, ar, ai, Val(2), Val(5))
     elseif w == 3
         _spread!(ext, p.coef, l0, u, ar, ai, Val(3), Val(6))
@@ -216,8 +234,9 @@ function _spread_dispatch!(ext, p::NUFFTType1, l0, u, ar, ai)
     end
 end
 
-function _spread!(ext::Vector{ComplexF32}, coef::Matrix{Float32},
-                  l0, u, ar, ai, ::Val{W}, ::Val{NP}) where {W,NP}
+function _spread!(
+        ext::Vector{ComplexF32}, coef::Matrix{Float32}, l0, u, ar, ai, ::Val{W}, ::Val{NP}
+    ) where {W, NP}
     c = ntuple(k -> ntuple(q -> coef[q, k], Val(NP)), Val(W))
     @inbounds for j in eachindex(l0)
         uj = u[j]

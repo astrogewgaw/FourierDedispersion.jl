@@ -1,5 +1,5 @@
 @testset "delay model" begin
-    fₕ, Δf, nchans, tsamp = 1600.0, 400.0, 16, 1e-3
+    fₕ, Δf, nchans, tsamp = 1600.0, 400.0, 16, 1.0e-3
 
     @testset "rates and offset" begin
         m = FD.DelayModel(fₕ, Δf, nchans, tsamp, 0.0, 30.0, 0.5; guard = 16)
@@ -24,10 +24,13 @@
     end
 
     @testset "kill mask" begin
-        mask = trues(nchans); mask[[1, 5]] .= false
+        mask = trues(nchans)
+        mask[[1, 5]] .= false
         m = FD.DelayModel(fₕ, Δf, nchans, tsamp, [0.0, 1.0]; kill_mask = mask)
         @test m.active == setdiff(1:nchans, [1, 5])
-        @test_throws ArgumentError FD.DelayModel(fₕ, Δf, nchans, tsamp, [0.0]; kill_mask = trues(3))
+        @test_throws ArgumentError FD.DelayModel(
+            fₕ, Δf, nchans, tsamp, [0.0]; kill_mask = trues(3)
+        )
     end
 
     @testset "uniform runs" begin

@@ -60,7 +60,7 @@ function gauss_legendre(n::Integer)
             dp = n * (z * p1 - p0) / (z * z - 1)
             δ = p1 / dp
             z -= δ
-            abs(δ) < 1e-16 && break
+            abs(δ) < 1.0e-16 && break
         end
         x[i] = z
         w[i] = 2 / ((1 - z * z) * dp * dp)

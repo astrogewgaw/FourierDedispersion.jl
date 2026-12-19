@@ -56,10 +56,17 @@ struct DelayModel
     max_delay::Int     # offset + ceil(largest positive τ) + guard
 end
 
-function DelayModel(fₕ::Real, Δf::Real, nf::Integer, δt::Real,
-                    dms::AbstractVector{<:Real};
-                    f_ref::Real = fₕ, kill_mask = nothing, guard::Integer = 64)
-    checkband(fₕ, Δf, nf, δt; strict=true)
+function DelayModel(
+        fₕ::Real,
+        Δf::Real,
+        nf::Integer,
+        δt::Real,
+        dms::AbstractVector{<:Real};
+        f_ref::Real = fₕ,
+        kill_mask = nothing,
+        guard::Integer = 64,
+    )
+    checkband(fₕ, Δf, nf, δt; strict = true)
     f_ref > 0 || throw(ArgumentError("f_ref must be > 0"))
     guard ≥ 0 || throw(ArgumentError("guard must be ≥ 0"))
     dm = Float64.(collect(dms))
@@ -96,8 +103,21 @@ function DelayModel(fₕ::Real, Δf::Real, nf::Integer, δt::Real,
     end
     max_tau = hi * max(max_pos, max_neg)
     max_delay = offset + Int(ceil(hi * max_pos)) + guard
-    return DelayModel(fh, bw, Int(nf), Float64(δt), fref, dm, rate,
-                      active, runs, max_tau, offset, Int(guard), max_delay)
+    return DelayModel(
+        fh,
+        bw,
+        Int(nf),
+        Float64(δt),
+        fref,
+        dm,
+        rate,
+        active,
+        runs,
+        max_tau,
+        offset,
+        Int(guard),
+        max_delay,
+    )
 end
 
 """
@@ -105,8 +125,9 @@ end
 
 Linear DM grid `dmₗ, dmₗ + δdm, …` up to `dmₕ`.
 """
-function DelayModel(fₕ::Real, Δf::Real, nf::Integer, δt::Real,
-                    dmₗ::Real, dmₕ::Real, δdm::Real; kw...)
+function DelayModel(
+        fₕ::Real, Δf::Real, nf::Integer, δt::Real, dmₗ::Real, dmₕ::Real, δdm::Real; kw...
+    )
     return DelayModel(fₕ, Δf, nf, δt, linear_dm_grid(dmₗ, dmₕ, δdm); kw...)
 end
 
@@ -141,7 +162,7 @@ isuniform(m::DelayModel) = length(m.runs) == 1
 
 # A grid stored in Float32 is dm0 + i * step rounded to Float32. Allow for that
 # rounding (a few ulp of the largest DM), plus 1e-3 of the spacing.
-_run_tol(step, a, b) = max(1e-3 * step, 8 * Float64(eps(Float32)) * max(abs(a), abs(b)))
+_run_tol(step, a, b) = max(1.0e-3 * step, 8 * Float64(eps(Float32)) * max(abs(a), abs(b)))
 
 # True if dm[i:j] lies within tolerance of the line through its endpoints.
 function _fits(dm, i, j)

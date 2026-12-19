@@ -13,5 +13,5 @@
 
     @test FD.wrap_turns(3.25) == 0.25
     @test FD.wrap_turns(-0.75) == 0.25
-    @test FD.dispersion_delay(1.0, 1000.0, Inf) ≈ FD.KDM / 1e6
+    @test FD.dispersion_delay(1.0, 1000.0, Inf) ≈ FD.KDM / 1.0e6
 end

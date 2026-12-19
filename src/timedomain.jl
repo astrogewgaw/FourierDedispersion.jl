@@ -7,8 +7,9 @@
 
 # A channel mask is given in the order `spec` stores its channels; the plan works
 # on the band highest-frequency first.
-_mask(spec::DynamicSpectrum, kill_mask) =
-    kill_mask === nothing || spec.foff < 0 ? kill_mask : reverse(kill_mask)
+function _mask(spec::DynamicSpectrum, kill_mask)
+    return kill_mask === nothing || spec.foff < 0 ? kill_mask : reverse(kill_mask)
+end
 
 """
     DDMTFFTPlan(spec::DynamicSpectrum, dms; f_ref = fhigh(spec), kill_mask = nothing, kw...)
@@ -17,7 +18,16 @@ _mask(spec::DynamicSpectrum, kill_mask) =
 A [`DDMTFFTPlan`](@ref) for the channels and sampling time of `spec`.
 `kill_mask`, if given, is in the order `spec` stores its channels.
 """
-DDMTFFTPlan(spec::DynamicSpectrum, dms::AbstractVector{<:Real}; kill_mask = nothing, kw...) =
-    DDMTFFTPlan(fhigh(spec), bandwidth(spec), nchans(spec), sampletime(spec), dms;
-                kill_mask = _mask(spec, kill_mask), kw...)
-
+function DDMTFFTPlan(
+        spec::DynamicSpectrum, dms::AbstractVector{<:Real}; kill_mask = nothing, kw...
+    )
+    return DDMTFFTPlan(
+        fhigh(spec),
+        bandwidth(spec),
+        nchans(spec),
+        sampletime(spec),
+        dms;
+        kill_mask = _mask(spec, kill_mask),
+        kw...,
+    )
+end
